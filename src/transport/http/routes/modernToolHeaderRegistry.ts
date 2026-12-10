@@ -83,9 +83,11 @@ export async function resolveModernToolHeaderRegistry(
     const snapshot = await acquireRuntimeCapabilityCatalog(connections, acquisitionVisibility, {
       serverConfigs,
       signal,
-      internalTools: lazy
-        ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
-        : internalTools,
+      internalTools: config.rawPassthrough
+        ? []
+        : lazy
+          ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
+          : internalTools,
       unprefixedTools: metaTools,
     });
     const selected = snapshot.resolve('tools', name);

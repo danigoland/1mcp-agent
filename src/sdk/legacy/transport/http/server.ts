@@ -645,6 +645,7 @@ export class ExpressServer {
         return;
       }
       logger.info('server.server.is.running.on.port.with.http.sse.and.streamable.http.transport.b730b0c1');
+      logger.info('server.raw.passthrough.enabled');
       logger.info('server.oauth.management.dashboard.oauth.4eaf12e9');
       onListening?.();
     });

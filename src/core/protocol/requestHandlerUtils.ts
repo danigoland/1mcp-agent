@@ -10,6 +10,7 @@ import { SchemaCache } from '@src/core/capabilities/schemaCache.js';
 import { ToolRegistry } from '@src/core/capabilities/toolRegistry.js';
 import { byCapabilities } from '@src/core/filtering/clientFiltering.js';
 import { FilteringService } from '@src/core/filtering/filteringService.js';
+import { extractUniqueServerNames, resolveRawPassthroughTarget } from '@src/core/passthrough/rawPassthrough.js';
 import { createConnectionResolver } from '@src/core/server/connectionResolver.js';
 import { ServerManager } from '@src/core/server/serverManager.js';
 import {
@@ -122,6 +123,12 @@ export function resolveCapabilityVisibility(
       isProjectBackendVisible(getConfiguredServerTargets()[connection.name], projectContext, projectPolicies),
     ),
   );
+  if (inboundConn.rawPassthrough) {
+    resolveRawPassthroughTarget(true, extractUniqueServerNames(candidates), {
+      lazyEnabled: ServerManager.current.getLazyLoadingOrchestrator?.()?.isEnabled() === true,
+      expectedTargetServer: inboundConn.rawTargetServer,
+    });
+  }
   const capable = byCapabilities(capabilityRequirement)(candidates);
 
   const visibility = createCapabilityVisibility(
@@ -137,10 +144,15 @@ export function resolveCapabilityVisibility(
       tagExpression: inboundConn.tagExpression,
       tagQuery: inboundConn.tagQuery,
       presetName: inboundConn.presetName,
+      ...(inboundConn.rawPassthrough ? { rawPassthrough: true, rawTargetServer: inboundConn.rawTargetServer } : {}),
     },
     capability === 'resources' ? getResourceRouteOwner(inboundConn.context) : undefined,
   );
-  const targetedVisibility = { ...visibility, ...(projectContext ? { projectContext } : {}) };
+  const targetedVisibility = {
+    ...visibility,
+    ...(projectContext ? { projectContext } : {}),
+    ...(inboundConn.rawPassthrough ? { rawPassthrough: true, rawTargetServer: inboundConn.rawTargetServer } : {}),
+  };
   if (capability === 'tools') attachCatalogCursorOwner(targetedVisibility, inboundConn.context);
   return targetedVisibility;
 }

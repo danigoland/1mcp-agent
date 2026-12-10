@@ -1,7 +1,14 @@
 import type { StreamableSessionAuthorizationBinding } from '@src/auth/sessionTypes.js';
 import { MESSAGES_ENDPOINT, SSE_ENDPOINT } from '@src/constants.js';
 import { AsyncLoadingOrchestrator } from '@src/core/capabilities/asyncLoadingOrchestrator.js';
+import { FilteringService } from '@src/core/filtering/filteringService.js';
+import {
+  extractUniqueServerNames,
+  parseRawQueryParam,
+  resolveRawPassthroughTarget,
+} from '@src/core/passthrough/rawPassthrough.js';
 import { ServerManager } from '@src/core/server/serverManager.js';
+import type { InboundConnectionConfig } from '@src/core/types/index.js';
 import logger from '@src/logger/logger.js';
 import { SSEServerTransport } from '@src/sdk/legacy/server/sse.js';
 import { ErrorCode } from '@src/sdk/legacy/types.js';
@@ -16,6 +23,7 @@ import {
 } from '@src/transport/http/middlewares/scopeAuthMiddleware.js';
 import tagsExtractor from '@src/transport/http/middlewares/tagsExtractor.js';
 import { getRequestSessionBinding, sessionBindingsMatch } from '@src/transport/http/streamableSessionAuthorization.js';
+import { sendBadRequest } from '@src/transport/http/utils/httpErrorHandler.js';
 
 import { Request, RequestHandler, Response, Router } from 'express';
 
@@ -42,9 +50,6 @@ export function setupSseRoutes(
         res.status(401).end();
         return;
       }
-      const transport = new LoggingSSEServerTransport(MESSAGES_ENDPOINT, res);
-
-      if (owner) owners.set(transport, owner);
 
       // Use validated tags and tag expression from scope auth middleware
       const tags = getValidatedTags(res);
@@ -52,18 +57,40 @@ export function setupSseRoutes(
       const tagFilterMode = getTagFilterMode(res);
       const tagQuery = getTagQuery(res);
       const presetName = getPresetName(res);
-
-      // Connect the transport using the server manager
-      await serverManager.connectTransport(transport, transport.sessionId, {
+      let connectConfig: InboundConnectionConfig = {
         grantedTags: getRequestTagGrant(res),
         tags,
         tagExpression,
         tagFilterMode,
         tagQuery,
         presetName,
-        enablePagination: req.query.pagination === 'true',
+        enablePagination: req.query?.pagination === 'true',
         customTemplate,
-      });
+      };
+      try {
+        const rawEnabled = parseRawQueryParam(req.query?.raw);
+        if (rawEnabled) {
+          const filtered = FilteringService.getFilteredConnections(serverManager.getClients(), connectConfig);
+          const rawContext = resolveRawPassthroughTarget(true, extractUniqueServerNames(filtered), {
+            lazyEnabled: serverManager.getLazyLoadingOrchestrator?.()?.isEnabled() === true,
+          });
+          connectConfig = {
+            ...connectConfig,
+            rawPassthrough: true,
+            rawTargetServer: rawContext.targetServer,
+          };
+        }
+      } catch (error) {
+        sendBadRequest(res, error instanceof Error ? error.message : 'Invalid raw passthrough request');
+        return;
+      }
+
+      const transport = new LoggingSSEServerTransport(MESSAGES_ENDPOINT, res);
+
+      if (owner) owners.set(transport, owner);
+
+      // Connect the transport using the server manager
+      await serverManager.connectTransport(transport, transport.sessionId, connectConfig);
 
       // Initialize notifications for async loading if enabled
       if (asyncOrchestrator) {

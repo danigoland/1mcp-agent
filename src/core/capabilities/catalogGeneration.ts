@@ -114,7 +114,7 @@ function hasOnlyUnicodeScalars(value: string): boolean {
   });
 }
 
-function capture(source: CapabilitySource): CatalogEntry {
+function capture(source: CapabilitySource, rawPassthrough = false): CatalogEntry {
   const origin = source.origin ?? 'external';
   if (
     !source.server.trim() ||
@@ -136,6 +136,7 @@ function capture(source: CapabilitySource): CatalogEntry {
     throw new TypeError('Invalid capability identity');
   let publicIdentity: string;
   if (source.publicIdentity !== undefined) publicIdentity = source.publicIdentity;
+  else if (rawPassthrough && origin === 'external') publicIdentity = upstreamIdentity;
   else if (source.kind === 'tools') publicIdentity = buildPublicToolName(source.server, upstreamIdentity);
   else if (source.kind === 'resources') publicIdentity = buildPublicResourceUri(source.server, upstreamIdentity);
   else if (source.kind === 'resourceTemplates')
@@ -149,7 +150,7 @@ function capture(source: CapabilitySource): CatalogEntry {
   )
     throw new TypeError('Unsupported resource URI template');
   if (!publicIdentity.trim() || !hasOnlyUnicodeScalars(publicIdentity)) throw new TypeError('Invalid public identity');
-  if (source.kind === 'tools' && !isValidPublicToolName(publicIdentity))
+  if (!rawPassthrough && source.kind === 'tools' && !isValidPublicToolName(publicIdentity))
     throw new TypeError('Invalid public tool name');
   const route = Object.freeze({
     kind: source.kind,
@@ -177,9 +178,10 @@ function capture(source: CapabilitySource): CatalogEntry {
 export function buildCatalogGeneration(
   id: number,
   sources: readonly CapabilitySource[],
-  options: { allowTemplateInstances?: boolean } = {},
+  options: { allowTemplateInstances?: boolean; rawPassthrough?: boolean } = {},
 ): CatalogGeneration {
   if (!Number.isSafeInteger(id) || id < 0) throw new TypeError('Invalid catalog generation');
+  const rawPassthrough = options.rawPassthrough === true;
   const quarantine: CatalogDiagnostic[] = [];
   const candidates: CatalogEntry[] = [];
   const reject = (source: CapabilitySourceIdentity | CapabilitySource, reason: CatalogDiagnostic['reason']): void => {
@@ -189,7 +191,7 @@ export function buildCatalogGeneration(
   };
   for (const source of sources) {
     try {
-      candidates.push(capture(source));
+      candidates.push(capture(source, rawPassthrough));
     } catch {
       reject(source, 'invalid-source');
     }

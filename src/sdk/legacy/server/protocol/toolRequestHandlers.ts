@@ -81,9 +81,11 @@ export function registerToolHandlers(
     const snapshot = await acquireRuntimeCapabilityCatalog(outboundConns, visibility, {
       serverConfigs,
       signal,
-      internalTools: lazy
-        ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
-        : internalTools,
+      internalTools: inboundConn.rawPassthrough
+        ? []
+        : lazy
+          ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
+          : internalTools,
       unprefixedTools: metaTools,
       continuation: cursor
         ? {
@@ -206,16 +208,21 @@ export function registerToolHandlers(
           phase = 'routing';
           const resolved = snapshot.resolve('tools', request.params.name);
           if (!resolved) {
-            const backend = Object.keys(serverConfigs).find((name) =>
-              request.params.name.startsWith(`${name}${MCP_URI_SEPARATOR}`),
-            );
+            const backend = inboundConn.rawPassthrough
+              ? inboundConn.rawTargetServer
+              : Object.keys(serverConfigs).find((name) =>
+                  request.params.name.startsWith(`${name}${MCP_URI_SEPARATOR}`),
+                );
             const selectionError = backend
               ? projectSelectionDiagnostic(serverConfigs[backend], visibility.projectContext, inboundConn)
               : undefined;
             if (selectionError) throw new MCPError(selectionError, ErrorCode.InvalidParams);
             const entry = snapshot.generation.resolve('tools', request.params.name);
-            const error =
-              entry && getDisabledSourceToolError(serverConfigs, entry.route.server, entry.route.upstreamIdentity);
+            const error = entry
+              ? getDisabledSourceToolError(serverConfigs, entry.route.server, entry.route.upstreamIdentity)
+              : inboundConn.rawPassthrough && inboundConn.rawTargetServer
+                ? getDisabledSourceToolError(serverConfigs, inboundConn.rawTargetServer, request.params.name)
+                : undefined;
             if (error) {
               writeLocalDiagnostic('warn', 'tool.rejected', () => ({
                 ...diagnosticRoute,

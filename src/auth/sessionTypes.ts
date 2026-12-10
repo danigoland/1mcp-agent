@@ -113,6 +113,8 @@ export interface StreamableSessionData extends ExpirableData {
   tagFilterMode?: 'simple-or' | 'advanced' | 'preset' | 'none';
   presetName?: string;
   enablePagination?: boolean;
+  rawPassthrough?: boolean;
+  rawTargetServer?: string;
   customTemplate?: string;
   lastAccessedAt: number;
   initializeResponse?: InitializeResponseData;

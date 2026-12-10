@@ -343,4 +343,36 @@ describe('immutable catalog generations', () => {
       expect(generation.resolve('resources', buildPublicResourceUri('files', uri))?.route.upstreamIdentity).toBe(uri);
     }
   });
+
+  it('emits unprefixed public identities in rawPassthrough mode while preserving route metadata', () => {
+    const longToolName = 'very_long_upstream_tool_name_that_exceeds_sixty_four_characters_total';
+    const generation = buildCatalogGeneration(
+      1,
+      [
+        source('tools', { object: { ...objects.tools, name: longToolName } }),
+        source('prompts'),
+        source('resources'),
+        source('resourceTemplates'),
+        source('tools', { server: '1mcp', origin: 'internal', publicIdentity: 'internal_probe' }),
+      ],
+      { rawPassthrough: true },
+    );
+
+    expect(generation.quarantine).toEqual([]);
+    const toolEntry = generation.resolve('tools', longToolName);
+    expect(toolEntry?.publicObject.name).toBe(longToolName);
+    expect(toolEntry?.route.upstreamIdentity).toBe(longToolName);
+    expect(readPublicCapabilityRoute(toolEntry?.publicObject)).toEqual({
+      kind: 'tools',
+      server: 'files',
+      upstreamIdentity: longToolName,
+    });
+
+    expect(generation.resolve('prompts', 'read')?.publicObject.name).toBe('read');
+    expect(generation.resolve('resources', 'file:///read')?.publicObject.uri).toBe('file:///read');
+    expect(generation.resolve('resourceTemplates', 'file:///{query}')?.publicObject.uriTemplate).toBe(
+      'file:///{query}',
+    );
+    expect(generation.resolve('tools', 'internal_probe')?.route.origin).toBe('internal');
+  });
 });

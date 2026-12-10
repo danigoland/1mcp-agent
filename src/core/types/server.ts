@@ -46,6 +46,8 @@ export interface InboundConnectionConfig extends TemplateConfig {
   readonly tagQuery?: TagQuery;
   readonly tagFilterMode?: 'simple-or' | 'advanced' | 'preset' | 'none';
   readonly enablePagination?: boolean;
+  readonly rawPassthrough?: boolean;
+  readonly rawTargetServer?: string;
   /** Stateless bridges must not take ownership of shared upstream callbacks. */
   readonly requestOnly?: boolean;
   /** Authorized logical Request Session; independent of a private bridge connection. */

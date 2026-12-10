@@ -45,6 +45,12 @@ import {
   pruneRuntimeResourceRoutes,
   RUNTIME_CATALOG_SCOPE_TTL_MS,
 } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
+import { FilteringService } from '@src/core/filtering/filteringService.js';
+import {
+  extractUniqueServerNames,
+  parseRawQueryParam,
+  resolveRawPassthroughTarget,
+} from '@src/core/passthrough/rawPassthrough.js';
 import { filterConnectionsForSession } from '@src/core/protocol/requestHandlerUtils.js';
 import type { ServerManager } from '@src/core/server/serverManager.js';
 import type { InboundConnectionConfig } from '@src/core/types/index.js';
@@ -585,7 +591,51 @@ export function setupModernHttpRoutes(
           return;
         }
       }
+      let rawEnabled = false;
+      const requestId = (req.body as { id?: string | number } | undefined)?.id ?? null;
+      const sendRawValidationError = (error: unknown) => {
+        res.status(400).json({
+          jsonrpc: '2.0',
+          id: requestId,
+          error: {
+            code: -32602,
+            message: error instanceof Error ? error.message : 'Invalid raw passthrough request',
+          },
+        });
+      };
+      try {
+        rawEnabled = parseRawQueryParam(req.query?.raw);
+      } catch (error) {
+        sendRawValidationError(error);
+        return;
+      }
       let config: InboundConnectionConfig = buildConfig(req, res);
+      const resolveRawConfig = (currentConfig: InboundConnectionConfig): InboundConnectionConfig => {
+        const filtered = FilteringService.getFilteredConnections(
+          filterConnectionsForSession(
+            serverManager.getClients(),
+            currentConfig.bindingId ?? currentConfig.logicalTemplateSessionId,
+          ),
+          currentConfig,
+        );
+        const rawContext = resolveRawPassthroughTarget(true, extractUniqueServerNames(filtered), {
+          lazyEnabled: serverManager.getLazyLoadingOrchestrator?.()?.isEnabled() === true,
+        });
+        return {
+          ...currentConfig,
+          rawPassthrough: true,
+          rawTargetServer: rawContext.targetServer,
+        };
+      };
+      const hasTemplateRequest = extractTemplateContextRequest(req) !== null;
+      if (rawEnabled && !hasTemplateRequest) {
+        try {
+          config = resolveRawConfig(config);
+        } catch (error) {
+          sendRawValidationError(error);
+          return;
+        }
+      }
       let bindingId: string | undefined;
       const prepareTemplates = async () => {
         const extracted = extractTemplateContextRequest(req);
@@ -642,6 +692,14 @@ export function setupModernHttpRoutes(
           await validation.close();
         }
         await prepareTemplates();
+        if (rawEnabled && hasTemplateRequest) {
+          try {
+            config = resolveRawConfig(config);
+          } catch (error) {
+            sendRawValidationError(error);
+            return;
+          }
+        }
         if (method === 'subscriptions/listen') {
           await serveModernSubscription(
             req,
@@ -665,6 +723,23 @@ export function setupModernHttpRoutes(
       const handler = createMcpHandler(
         async () => {
           await prepareTemplates();
+          if (rawEnabled && hasTemplateRequest) {
+            try {
+              config = resolveRawConfig(config);
+            } catch (error) {
+              const invalidRaw = new Server(
+                { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
+                { capabilities: { tools: {}, prompts: {}, resources: {} } },
+              );
+              const message = error instanceof Error ? error.message : 'Invalid raw passthrough request';
+              for (const operation of gatewayOperationSchema.options) {
+                invalidRaw.setRequestHandler(operation, async () => {
+                  throw new ProtocolError(-32602, message);
+                });
+              }
+              return observeModernProduct(invalidRaw);
+            }
+          }
           // The SDK validates the envelope and standard headers before entering
           // this factory. Bound live catalog observers before their first await.
           if (method === 'tools/call') {

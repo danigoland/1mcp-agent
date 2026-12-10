@@ -5752,6 +5752,10 @@ export const EVENT_REGISTRY = {
       error: 'error',
     },
   },
+  'server.raw.passthrough.enabled': {
+    message: 'Single-server raw passthrough (?raw=1) enabled',
+    fields: {},
+  },
 } as const satisfies Record<string, { readonly message: string; readonly fields: Readonly<Record<string, FieldRule>> }>;
 export type EventName = keyof typeof EVENT_REGISTRY;
 for (const definition of Object.values(EVENT_REGISTRY)) {

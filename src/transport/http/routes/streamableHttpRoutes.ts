@@ -1,7 +1,15 @@
 import { MCP_SERVER_NAME, MCP_SERVER_VERSION, STREAMABLE_HTTP_ENDPOINT } from '@src/constants.js';
 import { AsyncLoadingOrchestrator } from '@src/core/capabilities/asyncLoadingOrchestrator.js';
+import { FilteringService } from '@src/core/filtering/filteringService.js';
+import {
+  extractUniqueServerNames,
+  parseRawQueryParam,
+  resolveRawPassthroughTarget,
+} from '@src/core/passthrough/rawPassthrough.js';
+import { filterConnectionsForSession } from '@src/core/protocol/requestHandlerUtils.js';
 import { ServerManager } from '@src/core/server/serverManager.js';
 import { SessionAdmissionCapacityError } from '@src/core/server/sessionAdmission.js';
+import type { InboundConnectionConfig } from '@src/core/types/index.js';
 import { withProjectBinding } from '@src/domains/project-selection/projectBindingScope.js';
 import logger from '@src/logger/logger.js';
 import { withHttpProjectAdmission } from '@src/transport/http/middlewares/projectAdmission.js';
@@ -129,7 +137,12 @@ function wrapResponseForLogging(req: Request, res: Response, sessionId: string |
  * @param customTemplate - Optional custom template to include
  * @returns The inbound connection configuration
  */
-function buildConfigFromRequest(res: Response, req: Request, customTemplate?: string) {
+function buildConfigFromRequest(
+  res: Response,
+  req: Request,
+  customTemplate?: string,
+  rawOverrides?: Pick<InboundConnectionConfig, 'rawPassthrough' | 'rawTargetServer'>,
+): InboundConnectionConfig {
   return {
     grantedTags: getRequestTagGrant(res),
     tags: getValidatedTags(res),
@@ -139,6 +152,7 @@ function buildConfigFromRequest(res: Response, req: Request, customTemplate?: st
     presetName: getPresetName(res),
     enablePagination: req.query.pagination === 'true',
     customTemplate,
+    ...rawOverrides,
   };
 }
 
@@ -211,6 +225,13 @@ export function setupStreamableHttpRoutes(
     try {
       const headerSessionId = req.headers['mcp-session-id'] as string | undefined;
       const isInitialize = isInitializeRequest(req.body);
+      let rawEnabled = false;
+      try {
+        rawEnabled = parseRawQueryParam(req.query?.raw);
+      } catch (error) {
+        sendBadRequest(res, error instanceof Error ? error.message : 'Invalid raw query parameter');
+        return;
+      }
       const extractedContext = extractTemplateContextRequest(req);
       const sessionId = headerSessionId ?? (isInitialize ? extractedContext?.proof?.sessionId : undefined);
       const authorization = extractedContext
@@ -220,13 +241,30 @@ export function setupStreamableHttpRoutes(
         sendBadRequest(res, 'Request context proof rejected');
         return;
       }
+      let rawOverrides: Pick<InboundConnectionConfig, 'rawPassthrough' | 'rawTargetServer'> | undefined;
+      if (isInitialize && rawEnabled) {
+        const candidateConfig = buildConfigFromRequest(res, req, customTemplate);
+        const filtered = FilteringService.getFilteredConnections(
+          filterConnectionsForSession(serverManager.getClients(), sessionId),
+          candidateConfig,
+        );
+        try {
+          const rawContext = resolveRawPassthroughTarget(true, extractUniqueServerNames(filtered), {
+            lazyEnabled: serverManager.getLazyLoadingOrchestrator?.()?.isEnabled() === true,
+          });
+          rawOverrides = { rawPassthrough: true, rawTargetServer: rawContext.targetServer };
+        } catch (error) {
+          sendBadRequest(res, error instanceof Error ? error.message : 'Invalid raw passthrough request');
+          return;
+        }
+      }
       const result = await lifecycle.resolvePostSession({
         sessionId,
         deferActivity: true,
         authorizationBinding: getRequestSessionBinding(req),
         isInitializeRequest: isInitialize,
         createSessionData: () => ({
-          config: buildConfigFromRequest(res, req, customTemplate),
+          config: buildConfigFromRequest(res, req, customTemplate, rawOverrides),
           context: authorization?.status === 'trusted' ? authorization.context : undefined,
           contextProof:
             authorization?.status === 'trusted' && authorization.provenance === 'verified-local'

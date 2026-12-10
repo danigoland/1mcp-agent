@@ -119,6 +119,7 @@ export function createPreparationOwnerIdentity(
     tagQuery: filter.tagQuery,
     presetName: filter.presetName,
     projectFilterMode: filter.projectFilterMode ?? filter.tagFilterMode,
+    ...(filter.rawPassthrough ? { rawPassthrough: true, rawTargetServer: filter.rawTargetServer } : {}),
   };
   return createHash('sha256')
     .update(
@@ -169,11 +170,20 @@ function preparationToolResult(preparation: unknown, server?: string, tool?: str
   return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }], structuredContent: payload };
 }
 
-function nativeTarget(request: PreparationToolRequest, backendNames: string[]) {
+function nativeTarget(request: PreparationToolRequest, backendNames: string[], filterConfig?: InboundConnectionConfig) {
   if (request.name === 'tool_invoke') {
     const parsed = ToolInvokeInputSchema.safeParse(request.arguments);
     if (!parsed.success) return;
     return { backendName: parsed.data.server, toolName: parsed.data.toolName, arguments: parsed.data.args, meta: true };
+  }
+  if (filterConfig?.rawPassthrough && filterConfig.rawTargetServer) {
+    if (!backendNames.includes(filterConfig.rawTargetServer)) return;
+    return {
+      backendName: filterConfig.rawTargetServer,
+      toolName: request.name,
+      arguments: request.arguments,
+      meta: false,
+    };
   }
   const backendName = backendNames
     .sort((a, b) => b.length - a.length)
@@ -216,7 +226,7 @@ export async function admitBackendPreparationTool(
   } = {},
 ): Promise<PreparationToolAdmission> {
   const configured = getConfiguredServerTargets();
-  const candidate = nativeTarget(input.request, Object.keys(configured));
+  const candidate = nativeTarget(input.request, Object.keys(configured), input.filterConfig);
   if (!candidate || !isPreparationAffected(configured[candidate.backendName]?.preparation, candidate.toolName))
     return { kind: 'unaffected' };
   if (!requestScopes.getStore())

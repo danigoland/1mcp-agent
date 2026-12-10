@@ -51,6 +51,8 @@ function snapshotInboundConfig(
     ...(opts.tagQuery !== undefined ? { tagQuery: opts.tagQuery } : {}),
     ...(opts.tagFilterMode !== undefined ? { tagFilterMode: opts.tagFilterMode } : {}),
     ...(opts.enablePagination !== undefined ? { enablePagination: opts.enablePagination } : {}),
+    ...(opts.rawPassthrough !== undefined ? { rawPassthrough: opts.rawPassthrough } : {}),
+    ...(opts.rawTargetServer !== undefined ? { rawTargetServer: opts.rawTargetServer } : {}),
     ...(opts.requestOnly !== undefined ? { requestOnly: opts.requestOnly } : {}),
     ...(opts.bindingId !== undefined ? { bindingId: opts.bindingId } : {}),
     ...(opts.projectFilterMode !== undefined ? { projectFilterMode: opts.projectFilterMode } : {}),

@@ -42,6 +42,8 @@ export interface CapabilityVisibility {
   readonly resourceOwner?: ResourceRouteOwner;
   readonly serverCandidates: ReadonlyMap<string, string>;
   readonly filterSelection?: Readonly<Record<string, unknown>>;
+  readonly rawPassthrough?: boolean;
+  readonly rawTargetServer?: string;
 }
 
 export function createCapabilityVisibility(

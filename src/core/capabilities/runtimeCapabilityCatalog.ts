@@ -81,6 +81,7 @@ export interface RuntimeCatalogOptions {
   internalPrompts?: readonly unknown[];
   internalResourceTemplates?: readonly unknown[];
   unprefixedTools?: readonly Tool[];
+  rawPassthrough?: boolean;
   continuation?: {
     kind: CapabilityKind;
     cursor: string;
@@ -291,6 +292,7 @@ async function collectRuntimeCapabilityCatalog(
     : isSessionIndependent(visibility)
       ? undefined
       : visibility?.sessionId;
+  const rawPassthrough = options.rawPassthrough ?? visibility?.rawPassthrough === true;
   const scope = createHash('sha256')
     .update(
       JSON.stringify(
@@ -301,6 +303,7 @@ async function collectRuntimeCapabilityCatalog(
           visibility?.projectContext?.projectSet,
           visibility?.projectContext?.project.path,
           catalogOptions,
+          rawPassthrough,
           visibility ? Array.from(visibility.serverCandidates).sort(([a], [b]) => compareCodePoints(a, b)) : null,
         ],
         (_key, value: unknown) =>
@@ -596,7 +599,10 @@ async function collectRuntimeCapabilityCatalog(
   }
   assertCurrent();
   signal?.throwIfAborted();
-  const generation = buildCatalogGeneration(started, sources, { allowTemplateInstances: visibility === undefined });
+  const generation = buildCatalogGeneration(started, sources, {
+    allowTemplateInstances: visibility === undefined,
+    rawPassthrough,
+  });
   const keys = new Set(captured.keys());
   for (const source of sources) if (source.origin === 'internal') keys.add(source.connectionKey);
   const accepted = new Map<string, CatalogEntry>();
@@ -751,7 +757,7 @@ async function collectRuntimeCapabilityCatalog(
         registerCapabilityPaginationNotifications(source, connection);
       }
       // Generated resource identities use a scheme extension; retained legacy identities contain the MCP separator.
-      const identity = `urn:1mcp:resource:${randomUUID()}`;
+      const identity = rawPassthrough ? upstreamIdentity : `urn:1mcp:resource:${randomUUID()}`;
       const server = visibility?.serverCandidates.get(connectionKey) ?? connection.name ?? connectionKey;
       const entry: CatalogEntry = Object.freeze({
         route: Object.freeze({
