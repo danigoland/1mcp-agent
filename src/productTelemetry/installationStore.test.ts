@@ -21,6 +21,22 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
+async function runContenders<T>(count: number, operation: () => Promise<T>) {
+  // Bound acquisition by polling work instead of disk latency. The process tests
+  // exercise real deadlines. Keep the actual guard, lock, timers and fsyncs here.
+  let tick = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => tick++);
+  try {
+    const results = await Promise.allSettled(Array.from({ length: count }, operation));
+    return results.map((result) => {
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    });
+  } finally {
+    clock.mockRestore();
+  }
+}
+
 describe('installation controls and admission', () => {
   it('status and explicit controls never create an identity; disabled admission is inert', async () => {
     const { root, store } = await fixture();
@@ -35,7 +51,7 @@ describe('installation controls and admission', () => {
   });
   it('concurrent starts share one private identity and healthy notice', async () => {
     const { root, store, notice } = await fixture();
-    const tickets = await Promise.all(Array.from({ length: 8 }, () => store.admit()));
+    const tickets = await runContenders(8, () => store.admit());
     expect(tickets.every(Boolean)).toBe(true);
     expect(new Set(tickets.map((t) => t?.installationId)).size).toBe(1);
     expect(notice).toHaveBeenCalledTimes(1);
@@ -141,7 +157,8 @@ describe('generation-fenced aggregation and final claims', () => {
   it('merges concurrent deltas and never replays an attempted batch', async () => {
     const { store } = await fixture();
     const ticket = (await store.admit())!;
-    await Promise.all(Array.from({ length: 6 }, () => store.append(ticket, sample())));
+    const appended = await runContenders(6, () => store.append(ticket, sample()));
+    expect(appended).toEqual(Array(6).fill(true));
     const bodies: string[] = [];
     await store.attemptSend(ticket, (body) => {
       bodies.push(body);
@@ -222,21 +239,31 @@ describe('wire and shared queue bounds', () => {
       'help',
       'version',
     ];
-    for (let i = 0; i < 150; i++)
-      await store.append(ticket, {
-        ...sample(),
-        version: `0.1.${i}`,
-        counters: names.map((name) => ({ ...sample().counters[0], name })),
-      });
-    const state = JSON.parse(await readFile(path.join(root, 'installation/state.json'), 'utf8'));
-    expect(Buffer.byteLength(JSON.stringify(state.queue))).toBeLessThanOrEqual(256 * 1024);
-    expect(state.queue[0].version).not.toBe('0.1.0');
+    // Seed a full queue in one write, then cross the byte limit through a real append.
+    const file = path.join(root, 'installation/state.json');
+    const state = JSON.parse(await readFile(file, 'utf8'));
+    const facts = (i: number) => ({
+      ...sample(),
+      version: `0.1.${1000 + i}`,
+      counters: names.map((name) => ({ ...sample().counters[0], name })),
+    });
+    const summary = (i: number) => ({ ...facts(i), installation_id: ticket.installationId });
+    const limit = 256 * 1024;
+    // Fixed-width versions keep every summary the same size. Include array separators.
+    const capacity = Math.floor((limit - 1) / (Buffer.byteLength(JSON.stringify(summary(0))) + 1));
+    const queue = Array.from({ length: capacity }, (_, i) => summary(i));
+    await writeFile(file, JSON.stringify({ ...state, queue }));
+    expect(await store.append(ticket, facts(capacity))).toBe(true);
+    const persisted = JSON.parse(await readFile(file, 'utf8'));
+    expect(Buffer.byteLength(JSON.stringify(persisted.queue))).toBeLessThanOrEqual(limit);
+    expect(persisted.queue).toEqual([...queue.slice(1), summary(capacity)]);
     const bodies: string[] = [];
     while ((await store.status()).queuedSummaries)
       await store.attemptSend(ticket, (body) => {
         bodies.push(body);
       });
     expect(bodies.length).toBeGreaterThan(1);
+    expect(bodies.flatMap((body) => JSON.parse(body).summaries)).toEqual(persisted.queue);
     for (const body of bodies) {
       expect(Buffer.byteLength(body, 'utf8')).toBeLessThanOrEqual(65536);
       expect(JSON.parse(body).summaries.length).toBeLessThanOrEqual(100);

@@ -248,13 +248,13 @@ describe('commonFormatters', () => {
   });
 
   describe('formatDate', () => {
-    it('should format valid ISO date string', () => {
-      const result = formatDate('2023-01-15T12:30:00Z');
+    it('should format the local date near the end of the day', () => {
+      const result = formatDate(new Date(2023, 0, 15, 23, 30).toISOString());
       expect(result).toBe('Jan 15, 2023');
     });
 
-    it('should format valid ISO date string with different format', () => {
-      const result = formatDate('2023-12-25T00:00:00Z');
+    it('should format the local date near the start of the day', () => {
+      const result = formatDate(new Date(2023, 11, 25, 0, 30).toISOString());
       expect(result).toBe('Dec 25, 2023');
     });
 
@@ -336,7 +336,7 @@ describe('commonFormatters', () => {
     });
 
     it('should return formatted date for dates older than 7 days', () => {
-      const result = formatRelativeDate('2023-01-01T12:00:00Z');
+      const result = formatRelativeDate(new Date(2023, 0, 1, 12).toISOString());
       expect(result).toBe('Jan 1, 2023');
     });
 
@@ -358,11 +358,9 @@ describe('commonFormatters', () => {
 
   describe('formatTimestamp', () => {
     it('should format valid ISO timestamp with time', () => {
-      const result = formatTimestamp('2023-01-15T12:30:45Z');
-      // Result will depend on system locale, but should include date and time
+      const result = formatTimestamp(new Date(2023, 0, 15, 12, 30, 45).toISOString());
       expect(result).toMatch(/Jan.*15.*2023/);
-      // Time will be converted to local timezone, so just check it contains time info
-      expect(result).toMatch(/\d{1,2}:\d{2}:\d{2}/);
+      expect(result).toMatch(/12:30:45/);
     });
 
     it('should format timestamp with different time', () => {
@@ -404,11 +402,11 @@ describe('commonFormatters', () => {
 
     it('should handle extreme date values', () => {
       // Very old date
-      const veryOld = formatDate('1900-01-01T00:00:00Z');
+      const veryOld = formatDate(new Date(1900, 0, 1, 12).toISOString());
       expect(veryOld).toBe('Jan 1, 1900');
 
-      // Very future date - use noon to avoid timezone issues
-      const veryFuture = formatDate('2100-12-31T12:00:00Z');
+      // Very future date
+      const veryFuture = formatDate(new Date(2100, 11, 31, 12).toISOString());
       expect(veryFuture).toBe('Dec 31, 2100');
     });
 

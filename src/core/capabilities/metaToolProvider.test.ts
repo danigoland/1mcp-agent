@@ -24,6 +24,12 @@ vi.mock('@src/config/mcpConfigManager.js', () => ({
   },
 }));
 
+vi.mock('@src/core/validation/schemaPolicy.js', async (importOriginal) => {
+  const policy = await importOriginal<typeof import('@src/core/validation/schemaPolicy.js')>();
+  // Keep real schema compilation while giving these behavior tests room for concurrent worker scheduling.
+  return { ...policy, SCHEMA_LIMITS: Object.freeze({ ...policy.SCHEMA_LIMITS, compileMs: 2_000 }) };
+});
+
 describe('MetaToolProvider', () => {
   let toolRegistry: ToolRegistry;
   let schemaCache: SchemaCache;
@@ -841,13 +847,8 @@ describe('MetaToolProvider', () => {
         toolName: 'search',
       });
 
-      expect('error' in result).toBe(false);
-      if ('schema' in result && 'fromCache' in result) {
-        expect(result.fromCache).toBe(false);
-        expect(result.schema).toMatchObject(mockSchema);
-      } else {
-        throw new Error('Expected DescribeToolResult');
-      }
+      expect(result).not.toHaveProperty('error');
+      expect(result).toMatchObject({ fromCache: false, schema: mockSchema });
     });
 
     it('should return fromCache: true for cached schemas', async () => {
