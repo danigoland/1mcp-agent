@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createScopeAuthMiddleware,
   getAuthInfo,
+  getAuthRefreshFamilyId,
   revalidateAuthInfo,
   revalidateLegacyRequestAuthInfo,
 } from './scopeAuthMiddleware.js';
@@ -58,8 +59,8 @@ describe('native continuation authentication fence', () => {
 
   let sdkAuth: Request['auth'];
 
-  async function admit() {
-    const req = { headers: { authorization: `Bearer ${token}`, host: 'attacker.example' } } as unknown as Request;
+  async function admit(accessToken = token) {
+    const req = { headers: { authorization: `Bearer ${accessToken}`, host: 'attacker.example' } } as unknown as Request;
     const res = { locals: {}, status: vi.fn(), json: vi.fn(), set: vi.fn() } as unknown as Response;
     const next = vi.fn();
     await createScopeAuthMiddleware(provider)(req, res, next);
@@ -82,6 +83,39 @@ describe('native continuation authentication fence', () => {
   it('admits the configured stored resource independently of a spoofed Host', async () => {
     const auth = await admit();
     expect(await revalidateAuthInfo(auth)).toBe(true);
+  });
+
+  it('binds only admitted auth objects to their verified refresh family across rotation', async () => {
+    const renewable = { ...client, grant_types: ['authorization_code', 'refresh_token'] };
+    const resource = new URL(AgentConfigManager.getInstance().getUrl()).href;
+    const authorize = () => {
+      const code = provider.oauthStorage.authCodeRepository.create(
+        client.client_id,
+        client.redirect_uris[0],
+        resource,
+        ['tag:a', 'tag:b'],
+        60_000,
+        'challenge',
+      );
+      return provider.exchangeAuthorizationCode(renewable, code);
+    };
+    const initial = await authorize();
+    const auth = await admit(initial.access_token);
+    const familyId = getAuthRefreshFamilyId(auth);
+    expect(familyId).toBeTruthy();
+    expect(JSON.stringify([auth, sdkAuth])).not.toContain(familyId);
+    const forged = { ...auth, refreshFamilyId: familyId };
+    expect(getAuthRefreshFamilyId(forged)).toBeUndefined();
+    expect(getAuthRefreshFamilyId(await admit())).toBeUndefined();
+
+    const rotated = await provider.exchangeRefreshToken(renewable, initial.refresh_token!, ['tag:a']);
+    const refreshed = await admit(rotated.access_token);
+    expect(getAuthRefreshFamilyId(refreshed)).toBe(familyId);
+    expect(refreshed.grantedScopes).toEqual(['tag:a']);
+    const separate = await authorize();
+    const separateId = getAuthRefreshFamilyId(await admit(separate.access_token));
+    expect(separateId).toBeTruthy();
+    expect(separateId).not.toBe(familyId);
   });
 
   it.each(['', 'https://another-resource.example/', 'http://attacker.example/'])(

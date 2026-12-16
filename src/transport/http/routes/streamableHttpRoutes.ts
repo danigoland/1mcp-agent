@@ -1,11 +1,6 @@
 import { MCP_SERVER_NAME, MCP_SERVER_VERSION, STREAMABLE_HTTP_ENDPOINT } from '@src/constants.js';
 import { AsyncLoadingOrchestrator } from '@src/core/capabilities/asyncLoadingOrchestrator.js';
-import { FilteringService } from '@src/core/filtering/filteringService.js';
-import {
-  extractUniqueServerNames,
-  parseRawQueryParam,
-  resolveRawPassthroughTarget,
-} from '@src/core/passthrough/rawPassthrough.js';
+import { applyRawPassthroughConfig, parseRawQueryParam } from '@src/core/passthrough/rawPassthrough.js';
 import { filterConnectionsForSession } from '@src/core/protocol/requestHandlerUtils.js';
 import { ServerManager } from '@src/core/server/serverManager.js';
 import { SessionAdmissionCapacityError } from '@src/core/server/sessionAdmission.js';
@@ -243,16 +238,13 @@ export function setupStreamableHttpRoutes(
       }
       let rawOverrides: Pick<InboundConnectionConfig, 'rawPassthrough' | 'rawTargetServer'> | undefined;
       if (isInitialize && rawEnabled) {
-        const candidateConfig = buildConfigFromRequest(res, req, customTemplate);
-        const filtered = FilteringService.getFilteredConnections(
-          filterConnectionsForSession(serverManager.getClients(), sessionId),
-          candidateConfig,
-        );
         try {
-          const rawContext = resolveRawPassthroughTarget(true, extractUniqueServerNames(filtered), {
-            lazyEnabled: serverManager.getLazyLoadingOrchestrator?.()?.isEnabled() === true,
-          });
-          rawOverrides = { rawPassthrough: true, rawTargetServer: rawContext.targetServer };
+          const resolved = applyRawPassthroughConfig(
+            filterConnectionsForSession(serverManager.getClients(), sessionId),
+            buildConfigFromRequest(res, req, customTemplate),
+            { lazyEnabled: serverManager.getLazyLoadingOrchestrator?.()?.isEnabled() === true },
+          );
+          rawOverrides = { rawPassthrough: true, rawTargetServer: resolved.rawTargetServer };
         } catch (error) {
           sendBadRequest(res, error instanceof Error ? error.message : 'Invalid raw passthrough request');
           return;

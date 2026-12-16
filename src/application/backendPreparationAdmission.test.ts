@@ -827,4 +827,79 @@ describe('source operation preparation admission', () => {
       }),
     );
   });
+
+  it('admits unprefixed raw passthrough tool calls against the bound target server', async () => {
+    const f = fixture();
+    const rawFilter = {
+      ...f.input.filterConfig,
+      rawPassthrough: true,
+      rawTargetServer: 'codegraph',
+    };
+    const admission = await admitBackendPreparationTool(
+      {
+        ...f.input,
+        filterConfig: rawFilter,
+        request: { name: 'codegraph_explore', arguments: { query: 'Symbol' } },
+      },
+      f.ports,
+    );
+    expect(admission.kind).toBe('ready');
+    expect(f.ports.coordinator.resolveGrant).toHaveBeenCalledWith(
+      expect.objectContaining({
+        backendName: 'codegraph',
+        filterConfig: rawFilter,
+      }),
+    );
+  });
+
+  it('routes an upstream tool named tool_invoke in raw passthrough mode instead of parsing meta-tool args', async () => {
+    const f = fixture();
+    const toolInvokeDef: MCPServerParams = {
+      ...definition,
+      preparation: { ...definition.preparation!, affectedTools: ['tool_invoke'] },
+    };
+    f.configurePreparation(toolInvokeDef.preparation);
+    vi.mocked(getConfiguredServerTargets).mockReturnValue({ codegraph: toolInvokeDef });
+    f.ports.toolDefinition.mockResolvedValueOnce({
+      name: 'tool_invoke',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+    });
+
+    const admission = await admitBackendPreparationTool(
+      {
+        ...f.input,
+        filterConfig: { ...f.input.filterConfig, rawPassthrough: true, rawTargetServer: 'codegraph' },
+        request: { name: 'tool_invoke', arguments: { query: 'Symbol' } },
+      },
+      f.ports,
+    );
+    expect(admission.kind).toBe('ready');
+    expect(f.ports.toolDefinition).toHaveBeenCalledWith(
+      { toolName: 'tool_invoke' },
+      expect.objectContaining({ executionDeadlineMs: expect.any(Number) }),
+    );
+  });
+
+  it('preserves rawPassthrough filter overrides inside a request scope whose filterConfig predated raw resolution', async () => {
+    const f = fixture();
+    const baseFilter = { ...f.input.filterConfig };
+    const rawFilter = { ...baseFilter, rawPassthrough: true, rawTargetServer: 'codegraph' };
+    await withPreparationRequestScope({ filterConfig: baseFilter }, async () => {
+      const admission = await admitBackendPreparationTool(
+        {
+          ...f.input,
+          filterConfig: rawFilter,
+          request: { name: 'codegraph_explore', arguments: { query: 'Symbol' } },
+        },
+        f.ports,
+      );
+      expect(admission.kind).toBe('ready');
+      expect(f.ports.coordinator.resolveGrant).toHaveBeenCalledWith(
+        expect.objectContaining({
+          owner: createPreparationOwnerIdentity('runtime-a', f.input.authentication, rawFilter),
+          filterConfig: expect.objectContaining({ rawPassthrough: true, rawTargetServer: 'codegraph' }),
+        }),
+      );
+    });
+  });
 });

@@ -63,9 +63,14 @@ export async function resolveModernToolHeaderRegistry(
     await provider.initialize();
     const lazyOrchestrator = manager.getLazyLoadingOrchestrator?.();
     const lazy = lazyOrchestrator?.isEnabled() ?? false;
-    const internalTools = provider.getAvailableTools();
+    const internalTools = config.rawPassthrough ? [] : provider.getAvailableTools();
     const metaTools =
-      lazy && lazyOrchestrator ? (await lazyOrchestrator.getCapabilitiesForVisibility(visibility)).tools : [];
+      !config.rawPassthrough && lazy && lazyOrchestrator
+        ? (await lazyOrchestrator.getCapabilitiesForVisibility(visibility)).tools
+        : [];
+    const catalogInternalTools = lazy
+      ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
+      : internalTools;
     const serverConfigs = getConfiguredServerTargets();
     const args = (params as { arguments?: JsonValue }).arguments;
     const toolListContinuation =
@@ -83,11 +88,7 @@ export async function resolveModernToolHeaderRegistry(
     const snapshot = await acquireRuntimeCapabilityCatalog(connections, acquisitionVisibility, {
       serverConfigs,
       signal,
-      internalTools: config.rawPassthrough
-        ? []
-        : lazy
-          ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
-          : internalTools,
+      internalTools: catalogInternalTools,
       unprefixedTools: metaTools,
     });
     const selected = snapshot.resolve('tools', name);

@@ -159,7 +159,7 @@ interface RuntimeScope {
   admissionOutcomes: Map<string, { started: number; connectionKey: string; error?: SchemaBoundaryError }>;
   paginationConnections: OutboundConnections;
   resourceSources: Map<string, OutboundConnections>;
-  resourceRoutes: Map<string, RuntimeResourceRoute>;
+  resourceRoutes: Set<RuntimeResourceRoute>;
 }
 
 interface RuntimeState {
@@ -192,7 +192,7 @@ function resourceRouteIsCurrent(scope: RuntimeScope, route: RuntimeResourceRoute
 
 function pruneResourceRoutes(scope: RuntimeScope, connections: OutboundConnections): void {
   const retainedSources = new Set<string>();
-  for (const [identity, route] of scope.resourceRoutes) {
+  for (const route of scope.resourceRoutes) {
     const key = route.entry.route.connectionKey;
     if (
       !resourceRouteIsCurrent(scope, route) ||
@@ -200,7 +200,7 @@ function pruneResourceRoutes(scope: RuntimeScope, connections: OutboundConnectio
       route.connection.adapter !== route.adapter ||
       !isBackendDiscoverable(route.connection)
     ) {
-      scope.resourceRoutes.delete(identity);
+      scope.resourceRoutes.delete(route);
     } else retainedSources.add(key);
   }
   for (const [key, source] of scope.resourceSources) {
@@ -231,8 +231,8 @@ export function evictRuntimeCapabilityCatalogSession(connections: OutboundConnec
   const state = states.get(connections);
   if (!state) return;
   for (const [key, scope] of state.scopes) {
-    for (const [identity, route] of scope.resourceRoutes) {
-      if (!route.owner && route.sessionId === sessionId) scope.resourceRoutes.delete(identity);
+    for (const route of scope.resourceRoutes) {
+      if (!route.owner && route.sessionId === sessionId) scope.resourceRoutes.delete(route);
     }
     pruneResourceRoutes(scope, connections);
     if (scope.sessionId !== sessionId) continue;
@@ -347,7 +347,7 @@ async function collectRuntimeCapabilityCatalog(
       latestStarted: started,
       lastAccess: Date.now(),
       paginationConnections: new Map(captured),
-      resourceRoutes: new Map(),
+      resourceRoutes: new Set(),
       resourceSources: new Map(),
       admissionOutcomes: new Map(),
     };
@@ -357,12 +357,12 @@ async function collectRuntimeCapabilityCatalog(
   currentScope.lastAccess = Date.now();
   const scopedState = currentScope;
   const observedConnections = scopedState.paginationConnections;
-  for (const [identity, route] of scopedState.resourceRoutes) {
+  for (const route of scopedState.resourceRoutes) {
     if (
       captured.get(route.entry.route.connectionKey) !== route.connection ||
       route.connection.adapter !== route.adapter
     )
-      scopedState.resourceRoutes.delete(identity);
+      scopedState.resourceRoutes.delete(route);
   }
   const observeConnections = () => {
     observedConnections.clear();
@@ -741,13 +741,13 @@ async function collectRuntimeCapabilityCatalog(
       pruneResourceRoutes(scopedState, connections);
       const connection = captured.get(connectionKey);
       if (!connection) throw new Error('Unknown resource backend');
-      for (const [identity, route] of scopedState.resourceRoutes) {
+      for (const route of scopedState.resourceRoutes) {
         if (
           resourceRouteOwnedBy(route, visibility) &&
           route.entry.route.connectionKey === connectionKey &&
           route.entry.route.upstreamIdentity === upstreamIdentity
         )
-          return identity;
+          return route.entry.route.publicIdentity;
       }
       if (scopedState.resourceRoutes.size >= 1000) throw new Error('Resource route capacity exceeded');
       let source = scopedState.resourceSources.get(connectionKey);
@@ -772,7 +772,7 @@ async function collectRuntimeCapabilityCatalog(
         publicObject: Object.freeze({ name: upstreamIdentity, uri: identity }),
       });
       issuedResourceEntries.add(entry);
-      scopedState.resourceRoutes.set(identity, {
+      scopedState.resourceRoutes.add({
         entry,
         connection,
         adapter: connection.adapter,
@@ -785,11 +785,19 @@ async function collectRuntimeCapabilityCatalog(
     },
     resolve(kind: CapabilityKind, identity: string) {
       assertCurrent();
-      const routed = kind === 'resources' ? scopedState.resourceRoutes.get(identity) : undefined;
-      const issued =
-        routed && resourceRouteOwnedBy(routed, visibility) && resourceRouteIsCurrent(scopedState, routed)
-          ? routed
-          : undefined;
+      let issued: RuntimeResourceRoute | undefined;
+      if (kind === 'resources') {
+        for (const route of scopedState.resourceRoutes) {
+          if (
+            route.entry.route.publicIdentity === identity &&
+            resourceRouteOwnedBy(route, visibility) &&
+            resourceRouteIsCurrent(scopedState, route)
+          ) {
+            issued = route;
+            break;
+          }
+        }
+      }
       const entry =
         generation.resolve(kind, identity, keys) ??
         (issued &&
@@ -934,7 +942,11 @@ async function collectRuntimeCapabilityCatalog(
         publishConfiguredToolSnapshot(
           connection,
           generation.entries
-            .filter((entry) => entry.route.kind === 'tools' && entry.route.connectionKey === key)
+            // Configured-tool inspection shares the default catalog's reserved metadata policy.
+            .filter(
+              ({ route, rawToolRouteMetadata }) =>
+                route.kind === 'tools' && route.connectionKey === key && rawToolRouteMetadata === undefined,
+            )
             .map((entry) => entry.sourceObject as unknown as Tool),
           !admissionTimeouts.includes(key),
         );

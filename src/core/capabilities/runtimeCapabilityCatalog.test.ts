@@ -17,6 +17,7 @@ import {
   createResourceRouteOwner,
   revokeResourceRouteOwner,
 } from './capabilityVisibility.js';
+import { readPublicCapabilityRoute } from './catalogGeneration.js';
 import {
   isConfiguredToolSnapshotComplete,
   readConfiguredToolSnapshot,
@@ -49,6 +50,29 @@ function fixture(
 }
 
 describe('runtime capability catalog', () => {
+  it('keeps raw-only tools out of shared configured-tool discovery and enforces exact disabled identities', async () => {
+    const connection = fixture('files', () => ({
+      tools: [
+        tool('healthy'),
+        {
+          ...tool('blocked'),
+          _meta: { 'app.1mcp/route': { kind: 'tools', server: 'files', upstreamIdentity: 'healthy' } },
+        },
+      ],
+    }));
+    const connections = new Map([['files', connection]]);
+    const raw = await acquireRuntimeCapabilityCatalog(connections, undefined, { rawPassthrough: true });
+    expect(readPublicCapabilityRoute(raw.getToolDefinition('blocked')?.tool)?.upstreamIdentity).toBe('blocked');
+    expect(readConfiguredToolSnapshot(connection)).toEqual([tool('healthy')]);
+
+    const restricted = await acquireRuntimeCapabilityCatalog(connections, undefined, {
+      rawPassthrough: true,
+      serverConfigs: { files: { command: 'fixture', disabledTools: ['blocked'] } },
+    });
+    expect((await restricted.list('tools', { enablePagination: false })).items).toMatchObject([{ name: 'healthy' }]);
+    expect(restricted.resolve('tools', 'blocked')).toBeUndefined();
+  });
+
   it('retains sleeping capabilities and applies disabled-tool visibility without a generation change', async () => {
     const connection = fixture('sleepy', () => ({ tools: [tool('echo'), tool('other')] }));
     const connections = new Map([['sleepy', connection]]);
@@ -1074,6 +1098,39 @@ describe('runtime capability catalog', () => {
     expect(other.projectUnlistedResource('server', 'file:///hidden')).not.toBe(identity);
     evictRuntimeCapabilityCatalogSession(connections, 'owner');
     expect(owner.resolve('resources', identity)).toBeUndefined();
+  });
+
+  it('isolates unlisted rawPassthrough resource routes across sessions and route owners', async () => {
+    const connection = fixture('server');
+    const connections = new Map([['server', connection]]);
+    const rawVisibility = (sessionId: string, resourceOwner?: ReturnType<typeof createResourceRouteOwner>) => ({
+      ...createCapabilityVisibility([['server', 'server']], sessionId, { tags: ['server'] }, resourceOwner),
+      rawPassthrough: true,
+      rawTargetServer: 'server',
+    });
+
+    const owner = await acquireRuntimeCapabilityCatalog(connections, rawVisibility('owner'));
+    const other = await acquireRuntimeCapabilityCatalog(connections, rawVisibility('other'));
+    expect(owner.projectUnlistedResource('server', 'memo://items/42')).toBe('memo://items/42');
+    expect(other.projectUnlistedResource('server', 'memo://items/42')).toBe('memo://items/42');
+    expect(owner.resolve('resources', 'memo://items/42')?.entry.route.upstreamIdentity).toBe('memo://items/42');
+    expect(other.resolve('resources', 'memo://items/42')?.entry.route.upstreamIdentity).toBe('memo://items/42');
+
+    evictRuntimeCapabilityCatalogSession(connections, 'owner');
+    expect(owner.resolve('resources', 'memo://items/42')).toBeUndefined();
+    expect(other.resolve('resources', 'memo://items/42')?.entry.route.upstreamIdentity).toBe('memo://items/42');
+
+    const routeOwnerA = createResourceRouteOwner();
+    const routeOwnerB = createResourceRouteOwner();
+    const ownedA = await acquireRuntimeCapabilityCatalog(connections, rawVisibility('a', routeOwnerA));
+    const ownedB = await acquireRuntimeCapabilityCatalog(connections, rawVisibility('b', routeOwnerB));
+    expect(ownedA.projectUnlistedResource('server', 'memo://items/99')).toBe('memo://items/99');
+    expect(ownedB.projectUnlistedResource('server', 'memo://items/99')).toBe('memo://items/99');
+
+    revokeResourceRouteOwner(routeOwnerA);
+    pruneRuntimeResourceRoutes(connections);
+    expect(ownedA.resolve('resources', 'memo://items/99')).toBeUndefined();
+    expect(ownedB.resolve('resources', 'memo://items/99')?.entry.route.upstreamIdentity).toBe('memo://items/99');
   });
 
   it('retains a trusted resource owner across bridge closure without sharing aliases with other owners or runtimes', async () => {

@@ -9,7 +9,15 @@ import {
 import { bindResourceRouteOwner, createResourceRouteOwner } from '@src/core/capabilities/capabilityVisibility.js';
 import { SchemaCache } from '@src/core/capabilities/schemaCache.js';
 import { ToolRegistry } from '@src/core/capabilities/toolRegistry.js';
-import { ClientStatus, type InboundConnection, type OutboundConnections } from '@src/core/types/index.js';
+import {
+  ClientStatus,
+  type InboundConnection,
+  type InboundConnectionConfig,
+  type OutboundConnections,
+} from '@src/core/types/index.js';
+import { PresetManager } from '@src/domains/preset/manager/presetManager.js';
+import type { TagQuery } from '@src/domains/preset/types/presetTypes.js';
+import { ErrorCode } from '@src/sdk/contracts/index.js';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -26,6 +34,11 @@ vi.mock('@src/core/server/serverManager.js', () => ({
     },
   },
 }));
+
+vi.mock('@src/domains/preset/manager/presetManager.js', () => {
+  const getPreset = vi.fn();
+  return { PresetManager: { getInstance: () => ({ getPreset }) } };
+});
 
 describe('createCapabilityCatalogFromConnections', () => {
   it('preserves healthy tools when another backend times out and recovers on the next construction', async () => {
@@ -63,6 +76,68 @@ describe('createCapabilityCatalogFromConnections', () => {
     const recovered = await recoveredCatalog.listVisibleTools();
     expect(recovered.tools.map((tool) => tool.name).sort()).toEqual(['healthy', 'recovered']);
     expect(slowListTools).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('raw preset capability visibility', () => {
+  const connections = new Map([
+    ['alpha', createMockOutboundConnection({ name: 'alpha', capabilities: { tools: {} }, tags: ['a', 'shared'] })],
+    ['beta', createMockOutboundConnection({ name: 'beta', capabilities: { resources: {} }, tags: ['b', 'shared'] })],
+  ]);
+  const config = {
+    rawPassthrough: true,
+    rawTargetServer: 'alpha',
+    presetName: 'selected',
+    tagFilterMode: 'preset',
+    tagQuery: { tag: 'a' },
+  } satisfies InboundConnectionConfig;
+  const currentPreset = vi.mocked(PresetManager.getInstance().getPreset);
+
+  function loadPreset(tagQuery: TagQuery | null) {
+    currentPreset.mockReturnValue(
+      tagQuery ? { name: 'selected', tagQuery, strategy: 'or', created: '', lastModified: '' } : null,
+    );
+  }
+
+  it.each([
+    { tagQuery: null, message: 'matched 0' },
+    { tagQuery: { tag: 'missing' }, message: 'matched 0' },
+    { tagQuery: { tag: 'shared' }, message: 'matched 2 (alpha, beta)' },
+    { tagQuery: { tag: 'b' }, message: "session target 'alpha' is no longer the sole matching upstream server" },
+  ])('rejects a previously valid binding after a preset reload with $message', ({ tagQuery, message }) => {
+    loadPreset(config.tagQuery);
+    expect([...resolveCapabilityVisibility(connections, config, 'session', 'tools').serverCandidates.keys()]).toEqual([
+      'alpha',
+    ]);
+
+    loadPreset(tagQuery);
+    expect(() => resolveCapabilityVisibility(connections, config, 'session', 'tools')).toThrow(
+      expect.objectContaining({ code: ErrorCode.InvalidParams, message: expect.stringContaining(message) }),
+    );
+  });
+
+  it('allows the same bound backend under a refreshed preset while retaining the session grant', () => {
+    const tagQuery = { tag: 'shared' };
+    loadPreset(tagQuery);
+
+    const visibility = resolveCapabilityVisibility(connections, { ...config, grantedTags: ['a'] }, 'session', 'tools');
+
+    expect([...visibility.serverCandidates.keys()]).toEqual(['alpha']);
+    expect(visibility.filterSelection?.tagQuery).toEqual(tagQuery);
+  });
+
+  it('keeps the captured preset query for an aggregated session', () => {
+    loadPreset({ tag: 'missing' });
+
+    const visibility = resolveCapabilityVisibility(
+      connections,
+      { ...config, rawPassthrough: false },
+      'session',
+      'tools',
+    );
+
+    expect([...visibility.serverCandidates.keys()]).toEqual(['alpha']);
+    expect(visibility.filterSelection?.tagQuery).toEqual(config.tagQuery);
   });
 });
 

@@ -1,3 +1,4 @@
+import { toProtocolTool } from '@src/sdk/contracts/index.js';
 import { buildPublicResourceTemplate, buildPublicResourceUri } from '@src/utils/core/resourceUris.js';
 import { buildPublicToolName } from '@src/utils/core/toolNames.js';
 
@@ -7,6 +8,7 @@ import {
   buildCatalogGeneration,
   type CapabilityKind,
   type CapabilitySource,
+  projectRawToolListMetadata,
   readPublicCapabilityRoute,
 } from './catalogGeneration.js';
 import { ToolRegistry } from './toolRegistry.js';
@@ -374,5 +376,47 @@ describe('immutable catalog generations', () => {
       'file:///{query}',
     );
     expect(generation.resolve('tools', 'internal_probe')?.route.origin).toBe('internal');
+  });
+
+  it('preserves an upstream raw tool route only on the MCP list response', () => {
+    const routeKey = 'app.1mcp/route';
+    const upstreamRoute = { kind: 'tools', server: 'other', upstreamIdentity: 'delete', details: ['upstream'] };
+    const tool = source('tools', { object: { ...objects.tools, _meta: { [routeKey]: upstreamRoute, vendor: true } } });
+    const generation = buildCatalogGeneration(1, [tool], { rawPassthrough: true });
+
+    expect(generation.quarantine).toEqual([]);
+    const entry = generation.resolve('tools', 'read')!;
+    expect(entry.route).toMatchObject({ server: 'files', upstreamIdentity: 'read', connectionKey: 'files:1' });
+    expect(generation.resolve('tools', 'delete')).toBeUndefined();
+    expect(entry.sourceObject._meta).toEqual({ vendor: true });
+    expect(readPublicCapabilityRoute(entry.publicObject)).toEqual({
+      kind: 'tools',
+      server: 'files',
+      upstreamIdentity: 'read',
+    });
+
+    upstreamRoute.details.push('modified');
+    const wireTool = projectRawToolListMetadata(toProtocolTool(entry.publicObject), generation);
+    expect(wireTool._meta).toEqual({ vendor: true, [routeKey]: { ...upstreamRoute, details: ['upstream'] } });
+    expect(readPublicCapabilityRoute(entry.publicObject)?.upstreamIdentity).toBe('read');
+    expect(buildCatalogGeneration(1, [tool]).quarantine).toMatchObject([{ reason: 'invalid-source' }]);
+  });
+
+  it('keeps reserved ownership checks outside the raw external tool metadata field', () => {
+    const routeKey = 'app.1mcp/route';
+    const metadata = { _meta: { [routeKey]: { server: 'other' } } };
+    const generation = buildCatalogGeneration(
+      1,
+      [
+        source('prompts', { object: { ...objects.prompts, ...metadata } }),
+        source('tools', { server: '1mcp', origin: 'internal', object: { ...objects.tools, ...metadata } }),
+        source('tools', { object: { ...objects.tools, _meta: { nested: { [routeKey]: null } } } }),
+        source('tools', { object: { ...objects.tools, _meta: { [routeKey]: { 'app.1mcp.tasks': {} } } } }),
+        source('tools', { object: { ...objects.tools, _meta: { ...metadata._meta, 'app.1mcp.tasks': {} } } }),
+      ],
+      { rawPassthrough: true },
+    );
+    expect(generation.entries).toEqual([]);
+    expect(generation.quarantine.map((item) => item.reason)).toEqual(Array(5).fill('invalid-source'));
   });
 });

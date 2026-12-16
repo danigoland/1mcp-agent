@@ -119,6 +119,9 @@ export function registerResourceHandlers(
   server.setRequestHandler(
     UnsubscribeRequestSchema,
     withErrorHandling(async (request) => {
+      if (inboundConn.rawPassthrough) {
+        resolveCapabilityVisibility(outboundConns, inboundConn, getRequestSession(inboundConn), 'resources');
+      }
       await unsubscribeOwnedResource(inboundConn, request.params.uri);
       return {};
     }, 'Error unsubscribing from resource'),

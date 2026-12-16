@@ -9,6 +9,8 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
+import { ResourceListChangedNotificationSchema, ResourceUpdatedNotificationSchema } from '@src/sdk/legacy/types.js';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createTestProcessEnvironment } from '../../scripts/test-process-environment.mjs';
@@ -45,6 +47,16 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
 
   function writeConfig(mcpServers: Record<string, unknown>) {
     return fs.writeFile(configPath, JSON.stringify({ mcpServers }, null, 2), 'utf8');
+  }
+
+  function writePreset(tags: string[]) {
+    return fs.writeFile(
+      path.join(configDir, 'presets.json'),
+      JSON.stringify({
+        presets: { single: { strategy: 'or', tagQuery: { tags: { $in: tags } } } },
+      }),
+      'utf8',
+    );
   }
 
   function serverDef(id: string, tags: string[], extra: Record<string, unknown> = {}) {
@@ -93,8 +105,18 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
       transport: 'streamable-http',
       streamableHttpConfig: { url },
     });
-    await client.connect();
     clients.push(client);
+    await client.connect();
+    return client;
+  }
+
+  async function connectModernHttp(url: string, name: string): Promise<ModernClient> {
+    const client = new ModernClient(
+      { name, version: '1.0.0' },
+      { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+    );
+    modernClients.push(client);
+    await client.connect(new ModernHttpTransport(new URL(url)));
     return client;
   }
 
@@ -103,7 +125,7 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
       alpha: serverDef('alpha', ['alpha'], { disabledTools: ['blocked_tool'] }),
       beta: serverDef('beta', ['beta']),
     });
-    const { port, stdout } = await startServe(['--no-enable-config-reload']);
+    const { port, stdout } = await startServe(['--no-enable-config-reload', '--enable-client-notifications']);
     expect(stdout()).toContain('Single-server raw passthrough (?raw=1) enabled');
 
     // 1. Single-server raw=1 parity (Streamable HTTP)
@@ -119,6 +141,20 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
     const echoMeta = rawTools.tools.find((tool) => tool.name === 'echo')?._meta;
     expect(echoMeta).toMatchObject({
       'app.1mcp/route': { kind: 'tools', server: 'alpha', upstreamIdentity: 'echo' },
+    });
+    expect(rawTools.tools.find((tool) => tool.name === 'claimed_route')).toMatchObject({
+      description: 'Tool with upstream route metadata',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true },
+      _meta: {
+        'app.1mcp/route': { kind: 'tools', server: 'beta', upstreamIdentity: 'echo' },
+        'fixture.example/note': 'upstream',
+      },
+    });
+    const claimedRouteCall = await rawClient.callTool('claimed_route', {});
+    expect(JSON.parse((claimedRouteCall.content[0] as { text: string }).text)).toEqual({
+      server: 'alpha',
+      tool: 'claimed_route',
     });
 
     const rawCall = await rawClient.callTool('echo', { message: 'hello-raw' });
@@ -165,6 +201,28 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
     const readTemplated = await rawClient.getClient().readResource({ uri: 'memo://items/42' });
     expect(readTemplated.contents).toEqual([{ uri: 'memo://items/42', mimeType: 'text/plain', text: 'alpha:item:42' }]);
 
+    const resourceUpdates: string[] = [];
+    const resourceListChanges = vi.fn();
+    const rawPeer = rawClient.getClient();
+    rawPeer.setNotificationHandler(ResourceUpdatedNotificationSchema, ({ params: { uri } }) => {
+      resourceUpdates.push(uri);
+    });
+    rawPeer.setNotificationHandler(ResourceListChangedNotificationSchema, resourceListChanges);
+    const emitResourceNotifications = async () => {
+      const result = await rawClient.callTool('echo', { message: 'emit resource notifications' });
+      return JSON.parse((result.content[0] as { text: string }).text);
+    };
+    await rawPeer.subscribeResource({ uri: 'memo://test' });
+    expect(await emitResourceNotifications()).toEqual({ server: 'alpha', subscribed: true });
+    await vi.waitFor(() => {
+      expect(resourceUpdates).toEqual(['memo://test']);
+      expect(resourceListChanges).toHaveBeenCalledTimes(1);
+    });
+    await rawPeer.unsubscribeResource({ uri: 'memo://test' });
+    expect(await emitResourceNotifications()).toEqual({ server: 'alpha', subscribed: false });
+    await vi.waitFor(() => expect(resourceListChanges).toHaveBeenCalledTimes(2));
+    expect(resourceUpdates).toEqual(['memo://test']);
+
     // Completions
     const promptComp = await rawClient.getClient().complete({
       ref: { type: 'ref/prompt', name: 'summarize' },
@@ -181,20 +239,22 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
     // Pagination in raw=1 mode does not leak _1mcp_ names
     const paginatedRaw = await connectLegacyHttp(`http://127.0.0.1:${port}/mcp?tags=alpha&raw=1&pagination=true`);
     const pagedTools = await paginatedRaw.listTools();
-    expect(pagedTools.tools.map((tool) => tool.name)).toContain('echo');
-    expect(pagedTools.tools.some((tool) => tool.name.includes('_1mcp_'))).toBe(false);
+    expect(pagedTools.tools.map((tool) => tool.name)).toEqual(['claimed_route', 'echo']);
+    expect(pagedTools.nextCursor).toEqual(expect.any(String));
+    expect(pagedTools.nextCursor).not.toContain('_1mcp_');
+    const nextPage = await paginatedRaw.getClient().listTools({ cursor: pagedTools.nextCursor });
+    expect(nextPage.tools.map((tool) => tool.name)).toEqual([LONG_TOOL_NAME]);
+    expect(nextPage.nextCursor).toBeUndefined();
 
     // 2. Modern HTTP (2026-07-28) single-server raw=1 parity
-    const modernClient = new ModernClient(
-      { name: 'modern-raw-client', version: '1.0.0' },
-      { versionNegotiation: { mode: { pin: '2026-07-28' } } },
-    );
-    await modernClient.connect(new ModernHttpTransport(new URL(`http://127.0.0.1:${port}/mcp?tags=alpha&raw=1`)));
-    modernClients.push(modernClient);
+    const modernClient = await connectModernHttp(`http://127.0.0.1:${port}/mcp?tags=alpha&raw=1`, 'modern-raw-client');
 
     const modernTools = await modernClient.listTools();
     expect(modernTools.tools.map((t) => t.name)).toContain('echo');
     expect(modernTools.tools.some((t) => t.name.includes('_1mcp_'))).toBe(false);
+    expect(modernTools.tools.find((tool) => tool.name === 'claimed_route')?._meta).toMatchObject({
+      'app.1mcp/route': { kind: 'tools', server: 'beta', upstreamIdentity: 'echo' },
+    });
     const modernCall = await modernClient.callTool({ name: 'echo', arguments: { message: 'modern-raw' } });
     expect(JSON.parse((modernCall.content[0] as { text: string }).text)).toEqual({
       server: 'alpha',
@@ -207,6 +267,7 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
     const multiNames = multiTools.tools.map((tool) => tool.name);
     expect(multiNames).toContain('alpha_1mcp_echo');
     expect(multiNames).toContain('beta_1mcp_echo');
+    expect(multiNames).not.toContain('alpha_1mcp_claimed_route');
 
     const alphaCall = await multiClient.callTool('alpha_1mcp_echo', { message: 'multi-a' });
     const betaCall = await multiClient.callTool('beta_1mcp_echo', { message: 'multi-b' });
@@ -313,6 +374,16 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
     expect(await res.text()).toContain('lazy meta-tools');
   }, 20_000);
 
+  it('requires authentication before exposing raw capabilities on an authenticated listener', async () => {
+    await writeConfig({ alpha: serverDef('alpha', ['alpha']) });
+    const { port } = await startServe(['--enable-auth']);
+    const url = `http://127.0.0.1:${port}/mcp?tags=alpha&raw=1`;
+    await expect(connectLegacyHttp(url)).rejects.toMatchObject({ code: 401 });
+    await expect(connectModernHttp(url, 'unauthenticated-raw-client')).rejects.toThrow(
+      /401|unauthorized|missing authorization header/i,
+    );
+  }, 20_000);
+
   it('fails closed mid-session when dynamic config reload makes raw=1 match 2+ servers', async () => {
     await writeConfig({
       alpha: serverDef('alpha', ['alpha']),
@@ -335,6 +406,67 @@ describeHttpE2E('Single-server ?raw=1 passthrough E2E', () => {
       },
       { timeout: 15_000, interval: 200 },
     );
+  }, 30_000);
+
+  it('rechecks an open raw session against the current named preset', async () => {
+    await writeConfig({ alpha: serverDef('alpha', ['alpha']), beta: serverDef('beta', ['beta']) });
+    await writePreset(['alpha']);
+    const { port } = await startServe();
+    const url = `http://127.0.0.1:${port}/mcp?preset=single&raw=1`;
+    const rawClient = await connectLegacyHttp(url);
+    const call = await rawClient.callTool('echo', { message: 'before preset reload' });
+    expect(JSON.parse((call.content[0] as { text: string }).text).server).toBe('alpha');
+
+    await writePreset(['alpha', 'beta']);
+    await vi.waitFor(
+      async () => {
+        await expect(rawClient.listTools()).rejects.toThrow(/matched 2 \(alpha, beta\)/);
+      },
+      { timeout: 15_000, interval: 200 },
+    );
+
+    await writePreset(['nonexistent']);
+    await vi.waitFor(
+      async () => {
+        await expect(rawClient.listTools()).rejects.toThrow(/matched 0/);
+      },
+      { timeout: 15_000, interval: 200 },
+    );
+  }, 40_000);
+
+  it('rejects a different sole target for open raw clients and lets new clients bind it', async () => {
+    await writeConfig({ alpha: serverDef('alpha', ['selected']), beta: serverDef('beta', ['beta']) });
+    const { port } = await startServe(['--enable-config-reload']);
+    const url = `http://127.0.0.1:${port}/mcp?tags=selected&raw=true`;
+    const existingLegacy = await connectLegacyHttp(url);
+    const existingModern = await connectModernHttp(url, 'modern-before-target-switch');
+    const payload = { message: 'before target switch' };
+    const legacyCall = await existingLegacy.callTool('echo', payload);
+    const modernCall = await existingModern.callTool({ name: 'echo', arguments: payload });
+    for (const result of [legacyCall, modernCall]) {
+      expect(JSON.parse((result.content[0] as { text: string }).text).server).toBe('alpha');
+    }
+
+    await writeConfig({ alpha: serverDef('alpha', ['alpha']), beta: serverDef('beta', ['selected']) });
+    const switched = /target 'alpha' is no longer the sole matching upstream server; matched 1 \(beta\)/;
+    await vi.waitFor(
+      async () => {
+        await expect(existingLegacy.listTools()).rejects.toThrow(switched);
+        await expect(existingModern.listTools()).rejects.toThrow(switched);
+      },
+      { timeout: 15_000, interval: 200 },
+    );
+    await expect(existingLegacy.callTool('echo', payload)).rejects.toThrow(switched);
+    await expect(existingModern.callTool({ name: 'echo', arguments: payload })).rejects.toThrow(switched);
+    await expect(existingLegacy.getClient().unsubscribeResource({ uri: 'memo://test' })).rejects.toThrow(switched);
+
+    const newLegacy = await connectLegacyHttp(url);
+    const newModern = await connectModernHttp(url, 'modern-after-target-switch');
+    const newLegacyCall = await newLegacy.callTool('echo', payload);
+    const newModernCall = await newModern.callTool({ name: 'echo', arguments: payload });
+    for (const result of [newLegacyCall, newModernCall]) {
+      expect(JSON.parse((result.content[0] as { text: string }).text).server).toBe('beta');
+    }
   }, 30_000);
 });
 

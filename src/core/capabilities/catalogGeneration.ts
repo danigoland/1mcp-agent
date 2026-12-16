@@ -1,6 +1,8 @@
 import { MCP_SERVER_NAME, MCP_URI_SEPARATOR } from '@src/constants/mcp.js';
 import { type ImmutableJsonValue, toImmutableJsonValue } from '@src/gateway/contracts/immutableJson.js';
 import {
+  type JsonValue,
+  type Tool,
   toProtocolPrompt,
   toProtocolResource,
   toProtocolResourceTemplate,
@@ -45,6 +47,8 @@ export interface CatalogEntry {
   readonly route: CapabilityRoute;
   readonly sourceObject: CatalogObject;
   readonly publicObject: CatalogObject;
+  /** Opaque upstream data used only in a raw MCP tools/list response. */
+  readonly rawToolRouteMetadata?: ImmutableJsonValue;
 }
 
 export interface CatalogDiagnostic {
@@ -79,10 +83,13 @@ function reservedKey(key: string): boolean {
   return key === 'app.1mcp' || key.startsWith('app.1mcp/') || key.startsWith('app.1mcp.');
 }
 
-function hasReservedOwnership(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(hasReservedOwnership);
+function hasReservedOwnership(value: unknown, allowedKey?: string): boolean {
+  if (Array.isArray(value)) return value.some((item) => hasReservedOwnership(item));
   return (
-    objectValue(value) && Object.entries(value).some(([key, child]) => reservedKey(key) || hasReservedOwnership(child))
+    objectValue(value) &&
+    Object.entries(value).some(
+      ([key, child]) => (key !== allowedKey && reservedKey(key)) || hasReservedOwnership(child),
+    )
   );
 }
 
@@ -107,6 +114,13 @@ export function readPublicCapabilityRoute(
   });
 }
 
+/** Restore opaque upstream data at the MCP tools/list response boundary. */
+export function projectRawToolListMetadata(tool: Tool, generation: CatalogGeneration): Tool {
+  const metadata = generation.resolve('tools', tool.name)?.rawToolRouteMetadata;
+  if (metadata === undefined) return tool;
+  return { ...tool, _meta: { ...tool._meta, [routeMetadataKey]: metadata as JsonValue } };
+}
+
 function hasOnlyUnicodeScalars(value: string): boolean {
   return Array.from(value).every((character) => {
     const point = character.codePointAt(0)!;
@@ -125,11 +139,19 @@ function capture(source: CapabilitySource, rawPassthrough = false): CatalogEntry
     throw new TypeError('Invalid capability source identity');
 
   const normalized = converters[source.kind](source.object) as unknown as Record<string, unknown>;
+  const allowRawToolRoute = rawPassthrough && origin === 'external' && source.kind === 'tools';
   if (
     Object.keys(normalized).some(reservedKey) ||
-    ['_meta', 'annotations', 'extensions', 'namespaces'].some((key) => hasReservedOwnership(normalized[key]))
+    hasReservedOwnership(normalized._meta, allowRawToolRoute ? routeMetadataKey : undefined) ||
+    ['annotations', 'extensions', 'namespaces'].some((key) => hasReservedOwnership(normalized[key]))
   )
     throw new TypeError('Source asserted reserved ownership');
+  let rawToolRouteMetadata: ImmutableJsonValue | undefined;
+  if (allowRawToolRoute && objectValue(normalized._meta) && Object.hasOwn(normalized._meta, routeMetadataKey)) {
+    const { [routeMetadataKey]: metadata, ...sourceMeta } = normalized._meta;
+    rawToolRouteMetadata = toImmutableJsonValue(metadata);
+    normalized._meta = sourceMeta;
+  }
   const identityField = identityFields[source.kind];
   const upstreamIdentity = normalized[identityField];
   if (typeof upstreamIdentity !== 'string' || !upstreamIdentity.trim() || !hasOnlyUnicodeScalars(upstreamIdentity))
@@ -163,6 +185,7 @@ function capture(source: CapabilitySource, rawPassthrough = false): CatalogEntry
   return Object.freeze({
     route,
     sourceObject: toImmutableJsonValue(normalized) as CatalogObject,
+    ...(rawToolRouteMetadata === undefined ? {} : { rawToolRouteMetadata }),
     publicObject: toImmutableJsonValue({
       ...normalized,
       [identityField]: publicIdentity,

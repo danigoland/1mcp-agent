@@ -7,6 +7,7 @@ import {
 import { getConfiguredServerTargets } from '@src/config/configuredServerTargets.js';
 import { MCP_URI_SEPARATOR } from '@src/constants.js';
 import { attachCatalogCursorOwner } from '@src/core/capabilities/capabilityCatalog.js';
+import { projectRawToolListMetadata } from '@src/core/capabilities/catalogGeneration.js';
 import { InternalCapabilitiesProvider } from '@src/core/capabilities/internalCapabilitiesProvider.js';
 import { LazyLoadingOrchestrator } from '@src/core/capabilities/lazyLoadingOrchestrator.js';
 import {
@@ -72,20 +73,19 @@ export function registerToolHandlers(
     attachCatalogCursorOwner(visibility, inboundConn.context);
     const provider = InternalCapabilitiesProvider.getInstance();
     await provider.initialize();
-    const internalTools = provider.getAvailableTools();
+    const internalTools = inboundConn.rawPassthrough ? [] : provider.getAvailableTools();
     const metaTools =
-      lazy && lazyLoadingOrchestrator
+      !inboundConn.rawPassthrough && lazy && lazyLoadingOrchestrator
         ? (await lazyLoadingOrchestrator.getCapabilitiesForVisibility(visibility)).tools
         : [];
+    const catalogInternalTools = lazy
+      ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
+      : internalTools;
     const serverConfigs = getConfiguredServerTargets();
     const snapshot = await acquireRuntimeCapabilityCatalog(outboundConns, visibility, {
       serverConfigs,
       signal,
-      internalTools: inboundConn.rawPassthrough
-        ? []
-        : lazy
-          ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
-          : internalTools,
+      internalTools: catalogInternalTools,
       unprefixedTools: metaTools,
       continuation: cursor
         ? {
@@ -112,16 +112,21 @@ export function registerToolHandlers(
           async () => {
             bindOwnedCatalogConnections(outboundConns, inboundConn, 'tools');
             const { snapshot } = await acquire(request.params?.cursor, extra?.signal, { upstream: !lazy });
-            return snapshot.list<Tool>('tools', {
+            const projectRawTool = inboundConn.rawPassthrough
+              ? (tool: Tool) => projectRawToolListMetadata(tool, snapshot.generation)
+              : undefined;
+            let project: ((tool: Tool) => unknown) | undefined = projectRawTool;
+            if (!inboundConn.canonicalSchemaProjection) {
+              project = projectRawTool ? (tool) => projectLegacyTool(projectRawTool(tool)) : projectLegacyTool;
+            }
+            const page = await snapshot.list<Tool>('tools', {
               cursor: request.params?.cursor,
               enablePagination: inboundConn.enablePagination ?? false,
               filterSelection: { lazy },
               internalOnly: lazy,
-              responseBudget: {
-                limits: RESPONSE_JSON_VALUE_LIMITS,
-                ...(inboundConn.canonicalSchemaProjection ? {} : { project: projectLegacyTool }),
-              },
+              responseBudget: { limits: RESPONSE_JSON_VALUE_LIMITS, project },
             });
+            return projectRawTool ? { ...page, items: page.items.map(projectRawTool) } : page;
           },
           { cursor: request.params?.cursor, signal: extra?.signal },
         );
@@ -171,6 +176,10 @@ export function registerToolHandlers(
         writeLocalDiagnostic('info', 'tool.requested', requested);
         writeLocalDiagnostic('debug', 'tool.arguments', () => ({ ...requested, arguments: request.params.arguments }));
         try {
+          if (inboundConn.rawPassthrough) {
+            // Reject a reconfigured raw target before backend preparation can have side effects.
+            resolveCapabilityVisibility(outboundConns, inboundConn, getRequestSession(inboundConn), 'tools');
+          }
           const args = request.params.arguments;
           let preparation;
           try {
@@ -218,11 +227,12 @@ export function registerToolHandlers(
               : undefined;
             if (selectionError) throw new MCPError(selectionError, ErrorCode.InvalidParams);
             const entry = snapshot.generation.resolve('tools', request.params.name);
-            const error = entry
-              ? getDisabledSourceToolError(serverConfigs, entry.route.server, entry.route.upstreamIdentity)
-              : inboundConn.rawPassthrough && inboundConn.rawTargetServer
-                ? getDisabledSourceToolError(serverConfigs, inboundConn.rawTargetServer, request.params.name)
-                : undefined;
+            let error: ReturnType<typeof getDisabledSourceToolError>;
+            if (entry) {
+              error = getDisabledSourceToolError(serverConfigs, entry.route.server, entry.route.upstreamIdentity);
+            } else if (inboundConn.rawPassthrough && inboundConn.rawTargetServer) {
+              error = getDisabledSourceToolError(serverConfigs, inboundConn.rawTargetServer, request.params.name);
+            }
             if (error) {
               writeLocalDiagnostic('warn', 'tool.rejected', () => ({
                 ...diagnosticRoute,

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import {
   getCapabilityPaginationGeneration,
   registerCapabilityPaginationNotifications,
@@ -162,7 +164,7 @@ async function withSelectedInteractionConnection<T>(
           const snapshot = await acquireRuntimeCapabilityCatalog(
             new Map([[entry.route.connectionKey, privateSource]]),
             undefined,
-            { signal },
+            { signal, rawPassthrough: inbound.rawPassthrough },
           );
           const matches = snapshot.generation.entries.filter(
             (candidate) =>
@@ -171,6 +173,7 @@ async function withSelectedInteractionConnection<T>(
           );
           if (
             matches.length !== 1 ||
+            !isDeepStrictEqual(matches[0].rawToolRouteMetadata, entry.rawToolRouteMetadata) ||
             captureJson(matches[0].sourceObject, false, true).json !== captureJson(entry.sourceObject, false, true).json
           ) {
             throw new McpError(-32000, 'interaction_lost');

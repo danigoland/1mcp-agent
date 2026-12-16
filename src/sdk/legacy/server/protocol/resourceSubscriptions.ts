@@ -9,6 +9,7 @@ import {
   getProjectPreparationAuthorityIdentity,
   validateProjectPreparationAuthority,
 } from '@src/core/context/projectPreparationAuthority.js';
+import { RawPassthroughTargetError } from '@src/core/passthrough/rawPassthrough.js';
 import { getRequestSession, resolveCapabilityVisibility } from '@src/core/protocol/requestHandlerUtils.js';
 import { AgentConfigManager } from '@src/core/server/agentConfig.js';
 import {
@@ -289,6 +290,18 @@ function terminate(owner: Owner): void {
   void (owner.inbound.adapter.closeWhenIdle?.() ?? owner.inbound.adapter.close()).catch(() => {});
 }
 
+function handleOwnerFailure(owner: Owner, error: unknown): void {
+  if (!(error instanceof RawPassthroughTargetError) || owner.inbound.subscriptionListKinds !== undefined) {
+    terminate(owner);
+    return;
+  }
+  // Drop notification coverage while keeping the raw session available to return InvalidParams.
+  for (const { connection } of owner.catalogs.values()) catalogOwners.get(connection)?.delete(owner);
+  owner.catalogs.clear();
+  for (const watch of owner.watches.values()) loseWatchCoverage(watch);
+  releaseIdleProjectSubscription(owner);
+}
+
 /** Retained legacy URI watches are independent; a modern listen owns its complete acknowledged filter. */
 function loseWatchCoverage(watch: Watch): void {
   if (!watch.active || watch.owner.closed) return;
@@ -506,7 +519,7 @@ function monitorOwner(owner: Owner): void {
         }
       }
     })
-      .catch(() => terminate(owner))
+      .catch((error) => handleOwnerFailure(owner, error))
       .finally(() => {
         owner.checking = false;
       });
@@ -563,7 +576,7 @@ function enqueue(owner: Owner, bytes: number, delivery: () => Promise<void>): vo
         await delivery();
       });
     })
-    .catch(() => terminate(owner))
+    .catch((error) => handleOwnerFailure(owner, error))
     .finally(() => {
       owner.pending--;
       pendingUpdates--;

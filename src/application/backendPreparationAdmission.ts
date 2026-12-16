@@ -171,11 +171,6 @@ function preparationToolResult(preparation: unknown, server?: string, tool?: str
 }
 
 function nativeTarget(request: PreparationToolRequest, backendNames: string[], filterConfig?: InboundConnectionConfig) {
-  if (request.name === 'tool_invoke') {
-    const parsed = ToolInvokeInputSchema.safeParse(request.arguments);
-    if (!parsed.success) return;
-    return { backendName: parsed.data.server, toolName: parsed.data.toolName, arguments: parsed.data.args, meta: true };
-  }
   if (filterConfig?.rawPassthrough && filterConfig.rawTargetServer) {
     if (!backendNames.includes(filterConfig.rawTargetServer)) return;
     return {
@@ -184,6 +179,11 @@ function nativeTarget(request: PreparationToolRequest, backendNames: string[], f
       arguments: request.arguments,
       meta: false,
     };
+  }
+  if (request.name === 'tool_invoke') {
+    const parsed = ToolInvokeInputSchema.safeParse(request.arguments);
+    if (!parsed.success) return;
+    return { backendName: parsed.data.server, toolName: parsed.data.toolName, arguments: parsed.data.args, meta: true };
   }
   const backendName = backendNames
     .sort((a, b) => b.length - a.length)
@@ -260,9 +260,19 @@ async function admitScopedPreparationTool(
   input: PreparationToolAdmissionInput,
   ports: Parameters<typeof admitBackendPreparationTool>[1],
 ): Promise<PreparationToolAdmission> {
+  const scope = requestScopes.getStore()!;
+  const effectiveFilter: InboundConnectionConfig =
+    scope.filterConfig && input.filterConfig.rawPassthrough && !scope.filterConfig.rawPassthrough
+      ? {
+          ...scope.filterConfig,
+          rawPassthrough: input.filterConfig.rawPassthrough,
+          rawTargetServer: input.filterConfig.rawTargetServer,
+        }
+      : (scope.filterConfig ?? input.filterConfig);
+  const filterConfig = normalizePreparationFilterConfig(effectiveFilter);
   const declared = ConfigManager.getInstance().loadDeclaredServerConfigs();
   const configs = { ...declared.staticServers, ...declared.templateServers };
-  const target = nativeTarget(input.request, Object.keys(configs));
+  const target = nativeTarget(input.request, Object.keys(configs), filterConfig);
   if (!target) return { kind: 'unaffected' };
   const definition = configs[target.backendName];
   if (!isPreparationAffected(definition?.preparation, target.toolName)) return { kind: 'unaffected' };
@@ -274,8 +284,6 @@ async function admitScopedPreparationTool(
       target.meta ? target.toolName : undefined,
     ),
   });
-  const scope = requestScopes.getStore()!;
-  const filterConfig = normalizePreparationFilterConfig(scope.filterConfig ?? input.filterConfig);
   const presetRevision = filterConfig.presetName
     ? JSON.stringify(PresetManager.getInstance().getPreset(filterConfig.presetName))
     : undefined;

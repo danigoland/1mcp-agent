@@ -38,6 +38,13 @@ const OAUTH_CONSENT_PAGE_CSP_SUFFIX =
   "style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';";
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+// Keep verified lineage out of the SDK auth payload and any copies forwarded downstream.
+const verifiedRefreshFamilies = new WeakMap<AuthInfo, string>();
+
+export function getVerifiedRefreshFamilyId(auth: AuthInfo): string | undefined {
+  return verifiedRefreshFamilies.get(auth);
+}
+
 /**
  * Reads from a credential repository, mapping a denied permission heal to an
  * actionable OAuth server_error instead of a bare 500.
@@ -580,13 +587,15 @@ export class SDKOAuthServerProvider implements OAuthServerProvider {
       }
     }
 
-    return {
+    const auth: AuthInfo = {
       token,
       clientId: sessionData.clientId,
       scopes: sessionData.scopes,
       expiresAt: sessionData.expires,
       resource: sessionData.resource ? new URL(sessionData.resource) : undefined,
     };
+    if (refreshFamilyId) verifiedRefreshFamilies.set(auth, refreshFamilyId);
+    return auth;
   }
 
   /**

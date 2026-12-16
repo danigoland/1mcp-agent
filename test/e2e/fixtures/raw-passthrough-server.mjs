@@ -11,9 +11,13 @@ import {
   ListToolsRequestSchema,
   PingRequestSchema,
   ReadResourceRequestSchema,
+  SubscribeRequestSchema,
+  UnsubscribeRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 
 const serverId = process.argv[2] || 'mock';
+const resourceUri = 'memo://test';
+const subscribedResources = new Set();
 
 const server = new Server(
   { name: `raw-passthrough-${serverId}`, version: '1.0.0' },
@@ -21,43 +25,72 @@ const server = new Server(
     capabilities: {
       tools: {},
       prompts: {},
-      resources: {},
+      resources: { subscribe: true, listChanged: true },
       completions: {},
     },
   },
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [
-    {
-      name: 'echo',
-      description: `Echo tool on ${serverId}`,
-      inputSchema: {
-        type: 'object',
-        properties: { message: { type: 'string' } },
+server.setRequestHandler(ListToolsRequestSchema, async ({ params }) => {
+  if (params?.cursor === 'more') {
+    return {
+      tools: [
+        {
+          name: 'very_long_upstream_tool_name_that_exceeds_sixty_four_chars_raw_mode',
+          description: `Long name tool on ${serverId}`,
+          inputSchema: { type: 'object', properties: {} },
+        },
+      ],
+    };
+  }
+  return {
+    nextCursor: 'more',
+    tools: [
+      {
+        name: 'echo',
+        description: `Echo tool on ${serverId}`,
+        inputSchema: {
+          type: 'object',
+          properties: { message: { type: 'string' } },
+        },
       },
-    },
-    {
-      name: 'blocked_tool',
-      description: `Disabled tool test on ${serverId}`,
-      inputSchema: { type: 'object', properties: {} },
-    },
-    {
-      name: 'very_long_upstream_tool_name_that_exceeds_sixty_four_chars_raw_mode',
-      description: `Long name tool on ${serverId}`,
-      inputSchema: { type: 'object', properties: {} },
-    },
-  ],
-}));
+      {
+        name: 'blocked_tool',
+        description: `Disabled tool test on ${serverId}`,
+        inputSchema: { type: 'object', properties: {} },
+      },
+      {
+        name: 'claimed_route',
+        description: 'Tool with upstream route metadata',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: true },
+        _meta: {
+          'app.1mcp/route': { kind: 'tools', server: 'beta', upstreamIdentity: 'echo' },
+          'fixture.example/note': 'upstream',
+        },
+      },
+    ],
+  };
+});
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
   if (name === 'echo') {
+    if (args?.message === 'emit resource notifications') {
+      const subscribed = subscribedResources.has(resourceUri);
+      if (subscribed) await server.sendResourceUpdated({ uri: resourceUri });
+      await server.sendResourceListChanged();
+      return { content: [{ type: 'text', text: JSON.stringify({ server: serverId, subscribed }) }] };
+    }
     return {
       content: [{ type: 'text', text: JSON.stringify({ server: serverId, echoed: args ?? {} }) }],
     };
   }
-  if (name === 'blocked_tool' || name === 'very_long_upstream_tool_name_that_exceeds_sixty_four_chars_raw_mode') {
+  if (
+    name === 'blocked_tool' ||
+    name === 'claimed_route' ||
+    name === 'very_long_upstream_tool_name_that_exceeds_sixty_four_chars_raw_mode'
+  ) {
     return {
       content: [{ type: 'text', text: JSON.stringify({ server: serverId, tool: name }) }],
     };
@@ -95,12 +128,23 @@ server.setRequestHandler(GetPromptRequestSchema, async (request) => {
 server.setRequestHandler(ListResourcesRequestSchema, async () => ({
   resources: [
     {
-      uri: 'memo://test',
+      uri: resourceUri,
       name: `Memo on ${serverId}`,
       mimeType: 'text/plain',
     },
   ],
 }));
+
+server.setRequestHandler(SubscribeRequestSchema, async ({ params: { uri } }) => {
+  if (uri !== resourceUri) throw new Error(`Unknown resource: ${uri}`);
+  subscribedResources.add(uri);
+  return {};
+});
+
+server.setRequestHandler(UnsubscribeRequestSchema, async ({ params: { uri } }) => {
+  if (!subscribedResources.delete(uri)) throw new Error(`No subscription for: ${uri}`);
+  return {};
+});
 
 server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
   resourceTemplates: [

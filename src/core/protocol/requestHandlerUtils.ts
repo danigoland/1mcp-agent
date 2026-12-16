@@ -20,6 +20,8 @@ import {
   OutboundConnections,
 } from '@src/core/types/index.js';
 import type { MCPServerParams } from '@src/core/types/transport.js';
+import { PresetManager } from '@src/domains/preset/manager/presetManager.js';
+import { TagQueryEvaluator } from '@src/domains/preset/parsers/tagQueryEvaluator.js';
 import { getProjectBinding } from '@src/domains/project-selection/projectBindingScope.js';
 import { isProjectBackendVisible } from '@src/domains/project-selection/projectPolicy.js';
 import { createProjectBindingId } from '@src/domains/project-selection/projectSelection.js';
@@ -101,6 +103,16 @@ export function resolveLazyCapabilityVisibility(
   return resolveCapabilityVisibility(outboundConns, inboundConn, sessionId, 'tools');
 }
 
+function resolveCapabilityFilterConfig(inboundConn: InboundConnectionConfig): InboundConnectionConfig | undefined {
+  if (!inboundConn.rawPassthrough || inboundConn.tagFilterMode !== 'preset') return inboundConn;
+  if (!inboundConn.presetName) return undefined;
+
+  // A raw session keeps its bound target but reevaluates its named preset against live state.
+  const tagQuery = PresetManager.getInstance().getPreset(inboundConn.presetName)?.tagQuery;
+  if (!tagQuery || !TagQueryEvaluator.validateQuery(tagQuery).isValid) return undefined;
+  return { ...inboundConn, tagQuery };
+}
+
 /** Resolve request-time Filter Selection into a catalog-enforced Server Candidate Set. */
 export function resolveCapabilityVisibility(
   outboundConns: OutboundConnections,
@@ -115,7 +127,8 @@ export function resolveCapabilityVisibility(
   const projectPolicies = sessionId ? (templateManager?.getBindingPolicies?.(sessionId) ?? []) : [];
   // Scope template instances before applying client filters and availability.
   const sessionScoped = filterConnectionsForSession(outboundConns, sessionId);
-  const tagAndPresetScoped = FilteringService.getFilteredConnections(sessionScoped, inboundConn);
+  const filterConfig = resolveCapabilityFilterConfig(inboundConn);
+  const tagAndPresetScoped = filterConfig ? FilteringService.getFilteredConnections(sessionScoped, filterConfig) : [];
   const capabilityRequirement =
     capability === 'tools' ? { tools: {} } : capability === 'resources' ? { resources: {} } : { prompts: {} };
   const candidates = new Map(
@@ -142,7 +155,7 @@ export function resolveCapabilityVisibility(
       tagFilterMode: inboundConn.tagFilterMode,
       tags: inboundConn.tags,
       tagExpression: inboundConn.tagExpression,
-      tagQuery: inboundConn.tagQuery,
+      tagQuery: filterConfig?.tagQuery,
       presetName: inboundConn.presetName,
       ...(inboundConn.rawPassthrough ? { rawPassthrough: true, rawTargetServer: inboundConn.rawTargetServer } : {}),
     },

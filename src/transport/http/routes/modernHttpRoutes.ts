@@ -45,12 +45,7 @@ import {
   pruneRuntimeResourceRoutes,
   RUNTIME_CATALOG_SCOPE_TTL_MS,
 } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
-import { FilteringService } from '@src/core/filtering/filteringService.js';
-import {
-  extractUniqueServerNames,
-  parseRawQueryParam,
-  resolveRawPassthroughTarget,
-} from '@src/core/passthrough/rawPassthrough.js';
+import { applyRawPassthroughConfig, parseRawQueryParam } from '@src/core/passthrough/rawPassthrough.js';
 import { filterConnectionsForSession } from '@src/core/protocol/requestHandlerUtils.js';
 import type { ServerManager } from '@src/core/server/serverManager.js';
 import type { InboundConnectionConfig } from '@src/core/types/index.js';
@@ -116,6 +111,7 @@ import {
   withModernInteractionBinding,
 } from './modernInteractionBinding.js';
 import { observeModernProduct } from './modernProductTelemetry.js';
+import { ModernRawTargets } from './modernRawTargets.js';
 import {
   cancelModernSubscription,
   closeModernSubscriptions,
@@ -447,6 +443,7 @@ export function setupModernHttpRoutes(
     return;
   }
   const templateContexts = new ModernTemplateContextSessions();
+  const rawTargets = new ModernRawTargets();
   const catalogOwners = new Map<
     string,
     {
@@ -511,6 +508,7 @@ export function setupModernHttpRoutes(
   };
   const unwatchTemplates = serverManager.registerLogicalTemplateSessionCleanup?.((sessionId) => {
     const bindings = templateContexts.forgetSession(sessionId);
+    for (const binding of bindings) rawTargets.forgetTemplate(binding.id);
     for (const [key, retained] of catalogOwners) {
       if (!bindings.some((binding) => retained.templateBindingId === binding.id)) continue;
       if (retained.resourceOwner) revokeResourceRouteOwner(retained.resourceOwner);
@@ -522,6 +520,7 @@ export function setupModernHttpRoutes(
   serverManager.registerCleanup(async () => {
     unwatchTemplates?.();
     templateContexts.clear();
+    rawTargets.clear();
     catalogOwnersClosed = true;
     for (const retained of catalogOwners.values()) {
       if (retained.resourceOwner) revokeResourceRouteOwner(retained.resourceOwner);
@@ -565,6 +564,7 @@ export function setupModernHttpRoutes(
   const handleProjectPost = withHttpProjectAdmission(serverManager, async (req: Request, res: Response) => {
     const disconnect = bindDisconnectAbort(req, res);
     let releaseTemplateSession: (() => void) | undefined;
+    let releaseRawTarget: (() => void) | undefined;
     try {
       const request = webRequest(req, disconnect.controller.signal);
       const rejected =
@@ -610,23 +610,15 @@ export function setupModernHttpRoutes(
         return;
       }
       let config: InboundConnectionConfig = buildConfig(req, res);
-      const resolveRawConfig = (currentConfig: InboundConnectionConfig): InboundConnectionConfig => {
-        const filtered = FilteringService.getFilteredConnections(
+      const resolveRawConfig = (currentConfig: InboundConnectionConfig): InboundConnectionConfig =>
+        applyRawPassthroughConfig(
           filterConnectionsForSession(
             serverManager.getClients(),
             currentConfig.bindingId ?? currentConfig.logicalTemplateSessionId,
           ),
           currentConfig,
+          { lazyEnabled: serverManager.getLazyLoadingOrchestrator?.()?.isEnabled() === true },
         );
-        const rawContext = resolveRawPassthroughTarget(true, extractUniqueServerNames(filtered), {
-          lazyEnabled: serverManager.getLazyLoadingOrchestrator?.()?.isEnabled() === true,
-        });
-        return {
-          ...currentConfig,
-          rawPassthrough: true,
-          rawTargetServer: rawContext.targetServer,
-        };
-      };
       const hasTemplateRequest = extractTemplateContextRequest(req) !== null;
       if (rawEnabled && !hasTemplateRequest) {
         try {
@@ -674,6 +666,12 @@ export function setupModernHttpRoutes(
         };
         disconnect.controller.signal.throwIfAborted();
       };
+      // Commit a target only after SDK envelope validation, including on discovery.
+      const bindRawTarget = () => {
+        if (!rawEnabled) return;
+        if (hasTemplateRequest) config = resolveRawConfig(config);
+        releaseRawTarget = rawTargets.retain(req, getAuthInfo(res), config);
+      };
       const method = (req.body as { method?: unknown } | null)?.method;
       if (method === 'subscriptions/listen' || method === 'notifications/cancelled') {
         // Preserve the pinned SDK's envelope, header, version and wire validation ladder.
@@ -692,13 +690,11 @@ export function setupModernHttpRoutes(
           await validation.close();
         }
         await prepareTemplates();
-        if (rawEnabled && hasTemplateRequest) {
-          try {
-            config = resolveRawConfig(config);
-          } catch (error) {
-            sendRawValidationError(error);
-            return;
-          }
+        try {
+          bindRawTarget();
+        } catch (error) {
+          sendRawValidationError(error);
+          return;
         }
         if (method === 'subscriptions/listen') {
           await serveModernSubscription(
@@ -720,25 +716,17 @@ export function setupModernHttpRoutes(
         accepted.includes('text/event-stream') && !accepted.includes('application/json') ? 'sse' : 'auto';
       let activeHeaderRegistry: Awaited<ReturnType<typeof resolveModernToolHeaderRegistry>>;
       let ownsHeaderAdmission = false;
+      let rawRejection: unknown;
       const handler = createMcpHandler(
         async () => {
           await prepareTemplates();
-          if (rawEnabled && hasTemplateRequest) {
-            try {
-              config = resolveRawConfig(config);
-            } catch (error) {
-              const invalidRaw = new Server(
-                { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
-                { capabilities: { tools: {}, prompts: {}, resources: {} } },
-              );
-              const message = error instanceof Error ? error.message : 'Invalid raw passthrough request';
-              for (const operation of gatewayOperationSchema.options) {
-                invalidRaw.setRequestHandler(operation, async () => {
-                  throw new ProtocolError(-32602, message);
-                });
-              }
-              return observeModernProduct(invalidRaw);
-            }
+          try {
+            bindRawTarget();
+          } catch (error) {
+            // The SDK installs its own discovery handler and masks factory exceptions.
+            // Keep this rejection for the HTTP adapter and never create a gateway bridge.
+            rawRejection = error;
+            return new Server({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, { capabilities: {} });
           }
           // The SDK validates the envelope and standard headers before entering
           // this factory. Bound live catalog observers before their first await.
@@ -1063,6 +1051,11 @@ export function setupModernHttpRoutes(
           },
           () => handler.fetch(request, { parsedBody: req.body }),
         );
+        if (rawRejection) {
+          await response.body?.cancel();
+          sendRawValidationError(rawRejection);
+          return;
+        }
         await writeWebResponse(response, res);
       } finally {
         try {
@@ -1079,6 +1072,7 @@ export function setupModernHttpRoutes(
         }
       }
     } finally {
+      releaseRawTarget?.();
       releaseTemplateSession?.();
       disconnect.cleanup();
     }

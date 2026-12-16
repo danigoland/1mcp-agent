@@ -4,6 +4,7 @@ import { AgentConfigManager } from '@src/core/server/agentConfig.js';
 import { TagExpression } from '@src/domains/preset/parsers/tagQueryParser.js';
 import { TagQuery } from '@src/domains/preset/types/presetTypes.js';
 import logger from '@src/logger/logger.js';
+import { getVerifiedRefreshFamilyId } from '@src/sdk/legacy/auth/sdkOAuthServerProvider.js';
 import { requireBearerAuth } from '@src/sdk/legacy/server/auth/middleware/bearerAuth.js';
 import {
   registerRequestAuthRevalidator,
@@ -64,6 +65,12 @@ export interface AuthInfo {
 export { revalidateLegacyRequestAuthInfo };
 
 const requestTagGrants = new WeakMap<Response, readonly string[]>();
+const authRefreshFamilies = new WeakMap<AuthInfo, string>();
+
+/** Routing continuity only. Current scopes and authorization still come from the admitted access token. */
+export function getAuthRefreshFamilyId(auth: AuthInfo | undefined): string | undefined {
+  return auth && authRefreshFamilies.get(auth);
+}
 
 export function getRequestTagGrant(res: Response): readonly string[] | undefined {
   return requestTagGrants.get(res);
@@ -192,6 +199,8 @@ export function createScopeAuthMiddleware(oauthProvider?: SDKOAuthServerProvider
         grantedScopes,
         grantedTags,
       };
+      const familyId = getVerifiedRefreshFamilyId(authInfo);
+      if (familyId) authRefreshFamilies.set(authContext, familyId);
       const admittedGrant = normalizedGrant(authContext.clientId, grantedScopes);
       const admittedExpires = authInfo.expiresAt;
       const revalidate = async () => {

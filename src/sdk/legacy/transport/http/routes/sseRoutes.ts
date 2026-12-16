@@ -1,12 +1,7 @@
 import type { StreamableSessionAuthorizationBinding } from '@src/auth/sessionTypes.js';
 import { MESSAGES_ENDPOINT, SSE_ENDPOINT } from '@src/constants.js';
 import { AsyncLoadingOrchestrator } from '@src/core/capabilities/asyncLoadingOrchestrator.js';
-import { FilteringService } from '@src/core/filtering/filteringService.js';
-import {
-  extractUniqueServerNames,
-  parseRawQueryParam,
-  resolveRawPassthroughTarget,
-} from '@src/core/passthrough/rawPassthrough.js';
+import { applyRawPassthroughConfig, parseRawQueryParam } from '@src/core/passthrough/rawPassthrough.js';
 import { ServerManager } from '@src/core/server/serverManager.js';
 import type { InboundConnectionConfig } from '@src/core/types/index.js';
 import logger from '@src/logger/logger.js';
@@ -68,17 +63,10 @@ export function setupSseRoutes(
         customTemplate,
       };
       try {
-        const rawEnabled = parseRawQueryParam(req.query?.raw);
-        if (rawEnabled) {
-          const filtered = FilteringService.getFilteredConnections(serverManager.getClients(), connectConfig);
-          const rawContext = resolveRawPassthroughTarget(true, extractUniqueServerNames(filtered), {
+        if (parseRawQueryParam(req.query?.raw)) {
+          connectConfig = applyRawPassthroughConfig(serverManager.getClients(), connectConfig, {
             lazyEnabled: serverManager.getLazyLoadingOrchestrator?.()?.isEnabled() === true,
           });
-          connectConfig = {
-            ...connectConfig,
-            rawPassthrough: true,
-            rawTargetServer: rawContext.targetServer,
-          };
         }
       } catch (error) {
         sendBadRequest(res, error instanceof Error ? error.message : 'Invalid raw passthrough request');

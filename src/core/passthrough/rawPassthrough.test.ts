@@ -1,9 +1,15 @@
 import {
+  applyRawPassthroughConfig,
   extractUniqueServerNames,
   parseRawQueryParam,
   resolveRawPassthroughTarget,
 } from '@src/core/passthrough/rawPassthrough.js';
-import { ClientStatus, type OutboundConnection, type OutboundConnections } from '@src/core/types/index.js';
+import {
+  ClientStatus,
+  type InboundConnectionConfig,
+  type OutboundConnection,
+  type OutboundConnections,
+} from '@src/core/types/index.js';
 import { ErrorCode } from '@src/sdk/contracts/index.js';
 import { MCPError } from '@src/utils/core/errorTypes.js';
 
@@ -34,6 +40,7 @@ describe('rawPassthrough', () => {
       }
       expect(caught).toBeInstanceOf(MCPError);
       expect((caught as MCPError).code).toBe(ErrorCode.InvalidParams);
+      expect((caught as MCPError).message).toBe('Invalid raw query parameter: expected 1, true, 0, or false');
     });
   });
 
@@ -116,6 +123,69 @@ describe('rawPassthrough', () => {
       expect(caught).toBeInstanceOf(MCPError);
       expect((caught as MCPError).code).toBe(ErrorCode.InvalidParams);
       expect((caught as MCPError).message).toContain("target 'alpha'");
+    });
+  });
+
+  describe('applyRawPassthroughConfig', () => {
+    const connections: OutboundConnections = new Map([
+      [
+        'alpha',
+        {
+          name: 'alpha',
+          status: ClientStatus.Connected,
+          tags: ['alpha'],
+        } as unknown as OutboundConnection,
+      ],
+      [
+        'beta',
+        {
+          name: 'beta',
+          status: ClientStatus.Connected,
+          tags: ['beta'],
+        } as unknown as OutboundConnection,
+      ],
+    ]);
+
+    it('returns rawPassthrough overrides when filter matches exactly 1 server', () => {
+      const config: InboundConnectionConfig = { tags: ['alpha'], tagFilterMode: 'simple-or' };
+      expect(applyRawPassthroughConfig(connections, config)).toEqual({
+        tags: ['alpha'],
+        tagFilterMode: 'simple-or',
+        rawPassthrough: true,
+        rawTargetServer: 'alpha',
+      });
+    });
+
+    it('fails closed when filter matches 0 or 2+ servers', () => {
+      expect(() => applyRawPassthroughConfig(connections, { tags: ['missing'], tagFilterMode: 'simple-or' })).toThrow(
+        MCPError,
+      );
+      expect(() =>
+        applyRawPassthroughConfig(connections, { tags: ['alpha', 'beta'], tagFilterMode: 'simple-or' }),
+      ).toThrow(MCPError);
+    });
+
+    it('fails closed when lazyEnabled is true', () => {
+      expect(() =>
+        applyRawPassthroughConfig(connections, { tags: ['alpha'], tagFilterMode: 'simple-or' }, { lazyEnabled: true }),
+      ).toThrow(MCPError);
+    });
+
+    it('counts and binds only backends allowed by the caller tag grant', () => {
+      expect(
+        applyRawPassthroughConfig(connections, {
+          tags: ['alpha', 'beta'],
+          tagFilterMode: 'simple-or',
+          grantedTags: ['alpha'],
+        }).rawTargetServer,
+      ).toBe('alpha');
+      expect(() =>
+        applyRawPassthroughConfig(connections, {
+          tags: ['beta'],
+          tagFilterMode: 'simple-or',
+          grantedTags: ['alpha'],
+        }),
+      ).toThrow(/matched 0/);
     });
   });
 });
