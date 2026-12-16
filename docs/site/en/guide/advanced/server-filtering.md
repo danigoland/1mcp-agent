@@ -111,6 +111,18 @@ curl "http://localhost:3050/sse?tag-filter=%28web%2Capi%29%2Bprod"  # (web,api)+
 
 For HTTP/SSE entrypoints that accept both query parameters, `tags` and `tag-filter` remain mutually exclusive. Use `tag-filter` for advanced expressions, or prefer `--filter` on CLI-facing commands when available.
 
+### Single-server raw passthrough
+
+With this fork's HTTP runtime listening on port 3050, point your MCP client at this URL if the `github` tag matches exactly one server you can access:
+
+```text
+http://127.0.0.1:3050/mcp?tags=github&raw=1
+```
+
+List tools in your client and check that their names match the upstream server's names without a prefix such as `github_1mcp_`. You can also use `/mcp?preset=github-only&raw=1` if you have a preset named `github-only` that matches that server alone.
+
+See the [`serve` reference](/commands/serve#single-server-raw-passthrough) for supported transports, validation errors, and behavior after a reload.
+
 ## Tag Character Handling
 
 The 1MCP Agent provides robust handling of special characters in tags with automatic validation and user warnings.

@@ -98,6 +98,16 @@ HTTP starts without authentication are limited to loopback hosts by default. For
 - **`--drain-timeout <seconds>`**: Maximum time to let existing backend work finish before applying the deadline action; default `30`.
 - **`--on-drain-timeout <restart|abort>`**: Default `restart`: stop the old runtime after the deadline, interrupting unfinished calls, then activate the replacement. Use `abort` to cancel replacement and resume the old runtime. Calls are never automatically replayed.
 
+## Single-server raw passthrough
+
+This fork supports the `raw` query parameter on `/mcp` (Streamable HTTP in both protocol eras) and `/sse` when legacy SSE is available. Use `raw=1` or `raw=true` to expose upstream tool and prompt names, resource URIs, and resource URI templates without a server prefix. Omitting `raw` or setting it to `0` or `false` uses normal gateway naming. Boolean values are case-insensitive.
+
+The effective filter must match exactly one upstream server visible to the client. Invalid or repeated `raw` values, zero or multiple matching servers, and lazy loading (`--enable-lazy-loading`) are rejected with HTTP 400 at admission or MCP Invalid Params (`-32602`). Authentication, tag permissions, and disabled-tool rules still apply.
+
+Raw requests are bound to the selected backend. If a config or preset reload makes that backend stop being the sole match, requests on the existing binding fail with Invalid Params. Use a new session or a separate client or filter binding to select a different backend. Modern HTTP clients without a session ID or verified template binding use a routing binding based on their authorization, client identity, and filter. That binding expires after 15 minutes of inactivity.
+
+See [Server Filtering](/guide/advanced/server-filtering#single-server-raw-passthrough) for a client URL example.
+
 ## Runtime Scope and Lifecycle
 
 A **Runtime Scope** is a configuration directory. Runtime uniqueness is scoped to the config directory, not the whole machine: the default config directory is the default Runtime Scope, and an alternate `--config-dir` is a separate Runtime Scope that can run its own runtime.

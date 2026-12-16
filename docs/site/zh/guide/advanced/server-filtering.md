@@ -105,6 +105,18 @@ curl "http://localhost:3050/sse?tag-filter=%28web%2Capi%29%2Bprod"  # (web,api)+
 
 在同时支持这两个 HTTP/SSE 查询参数的入口上，也就是通过查询参数传递 `tags` 与 `tag-filter` 时，这两种查询方式仍然互斥，不能一起使用。高级表达式建议使用 `tag-filter`；在 CLI 命令面上如支持 `--filter`，则优先使用 `--filter`。
 
+### 单服务器原始透传
+
+如果客户端需要使用上游工具的原始名称，可以启用本分支的原始透传模式。为目标上游服务器添加 `github` 标签，确保筛选结果只有这一台服务器，然后在 MCP 客户端中使用以下连接 URL。
+
+```text
+http://127.0.0.1:3050/mcp?tags=github&raw=1
+```
+
+连接后，查看客户端列出的工具，确认工具名称与上游一致且没有 1MCP 添加的服务器前缀。也可以通过 `preset` 选择目标，例如 `/mcp?preset=github-only&raw=1`，其中 `github-only` 是只匹配该服务器的预设。
+
+有关参数和连接限制，请参阅[单服务器原始透传命令参考](/zh/commands/serve#单服务器原始透传)。
+
 ## 标签字符处理
 
 1MCP 代理提供强大的特殊字符处理功能，并提供自动验证和用户警告。
