@@ -150,8 +150,8 @@ jobs:
           writeFileSync('sea-intel-release.json', JSON.stringify(config), { flag: 'wx' });
           NODE
             node --build-sea sea-intel-release.json
-            codesign --force --sign - --entitlements entitlements.plist 1mcp
-            codesign --verify --strict 1mcp
+            codesign --force --sign - --entitlements entitlements.plist ./1mcp
+            codesign --verify --strict ./1mcp
           else
             pnpm "$BUILD_SCRIPT"
           fi
