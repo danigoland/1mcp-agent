@@ -126,13 +126,35 @@ jobs:
         with:
           cache-deps: 'false'
 
+      - name: Select the fork release Node.js runtime
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/setup-node@v6
+        with:
+          # The Node 24 postject build fails to launch on macOS 15 Intel.
+          node-version: ${{ matrix.platform == 'darwin-x64' && '26.15.0' || '24.24.0' }}
+          package-manager-cache: false
+
       - name: Build and create SEA binary
         env:
           BUILD_SCRIPT: ${{ matrix.script }}
+          USE_BUILT_IN_SEA: ${{ github.event_name == 'workflow_dispatch' && matrix.platform == 'darwin-x64' }}
         shell: bash
         run: |
           pnpm sea:build
-          pnpm "$BUILD_SCRIPT"
+          if [[ "$USE_BUILT_IN_SEA" == 'true' ]]; then
+            node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+
+          const config = JSON.parse(readFileSync('sea-config.json', 'utf8'));
+          config.output = '1mcp';
+          writeFileSync('sea-intel-release.json', JSON.stringify(config), { flag: 'wx' });
+          NODE
+            node --build-sea sea-intel-release.json
+            codesign --force --sign - --entitlements entitlements.plist 1mcp
+            codesign --verify --strict 1mcp
+          else
+            pnpm "$BUILD_SCRIPT"
+          fi
 
       - name: Test binary functionality (Unix)
         if: ${{ !startsWith(matrix.platform, 'win32') }}
@@ -177,7 +199,24 @@ jobs:
           ].join('\n');
           const source = readFileSync(input, 'utf8').replaceAll('\r\n', '\n');
           assert.equal(source.split(original).length, 2, 'Expected one Node launcher in the raw passthrough suite');
-          writeFileSync(output, source.replace(original, replacement), { flag: 'wx' });
+          let suite = source.replace(original, replacement);
+          // Reload coverage calls tools as soon as clients connect. Wait for discovery
+          // on slower runners before making the calls that assert the backend identity.
+          for (const [phase, legacy, modern] of [
+            ['before', 'existingLegacy', 'existingModern'],
+            ['after', 'newLegacy', 'newModern'],
+          ]) {
+            const connect = `    const ${modern} = await connectModernHttp(url, 'modern-${phase}-target-switch');`;
+            assert.equal(suite.split(connect).length, 2, `Expected one ${phase} target switch connection`);
+            suite = suite.replace(connect, [
+              connect,
+              '    await vi.waitFor(async () => {',
+              `      expect((await ${legacy}.listTools()).tools.map((tool) => tool.name)).toContain('echo');`,
+              `      expect((await ${modern}.listTools()).tools.map((tool) => tool.name)).toContain('echo');`,
+              '    }, { timeout: 10_000, interval: 200 });',
+            ].join('\n'));
+          }
+          writeFileSync(output, suite, { flag: 'wx' });
           NODE
           pnpm test:e2e test/e2e/raw-passthrough-sea-ci.e2e.test.ts --retry=0
 
