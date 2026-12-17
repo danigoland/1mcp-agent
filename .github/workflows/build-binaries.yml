@@ -20,6 +20,15 @@ on:
         required: false
         type: string
   workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Exact fork release commit to build.
+        required: true
+        type: string
+      version:
+        description: Expected binary version.
+        required: true
+        type: string
 
 concurrency:
   group: binaries-${{ github.workflow }}-${{ github.ref }}
@@ -31,11 +40,11 @@ env:
 jobs:
   binaries:
     runs-on: ${{ matrix.runner || matrix.os }}
-    environment: release
     permissions:
-      contents: write
+      contents: read
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           # Linux builds
@@ -141,6 +150,36 @@ jobs:
         run: |
           .\scripts\test-binary-windows.ps1 -BinaryPath ".\1mcp.exe" -Platform "$env:PLATFORM"
         shell: powershell
+
+      - name: Test raw passthrough against the standalone candidate
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { resolve } from 'node:path';
+
+          const binary = resolve(process.platform === 'win32' ? '1mcp.exe' : '1mcp');
+          const input = 'test/e2e/raw-passthrough.e2e.test.ts';
+          const output = 'test/e2e/raw-passthrough-sea-ci.e2e.test.ts';
+          const original = [
+            '      command: process.execPath,',
+            '      args: [',
+            "        path.resolve(process.cwd(), 'build/index.js'),",
+            "        'serve',",
+          ].join('\n');
+          const replacement = [
+            `      command: ${JSON.stringify(binary)},`,
+            '      args: [',
+            "        'serve',",
+          ].join('\n');
+          const source = readFileSync(input, 'utf8').replaceAll('\r\n', '\n');
+          assert.equal(source.split(original).length, 2, 'Expected one Node launcher in the raw passthrough suite');
+          writeFileSync(output, source.replace(original, replacement), { flag: 'wx' });
+          NODE
+          pnpm test:e2e test/e2e/raw-passthrough-sea-ci.e2e.test.ts --retry=0
 
       - name: Verify exact candidate binary version
         if: inputs.version != ''
